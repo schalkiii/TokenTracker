@@ -4,7 +4,7 @@
 // 云端同步设备轮换工具。
 //
 // 背景：免费 / 已过期档的 Cloud 同步只有一个活跃设备槽位（machine_limit=1），
-// 上传额度按账号计算（每天一次）。多台异地设备想轮流同步时，需要定期把槽位
+// 上传额度按机器槽分别计算（每天一次，UTC 零点重置）。多台异地设备想轮流同步时，需要定期把槽位
 // 从当前设备切到下一台：先暂停当前设备，再恢复目标设备。服务端的
 // remove-device 实际是把设备置为 paused（历史数据保留），可随时换回。
 //
@@ -15,6 +15,9 @@
 //
 // 轮换后默认触发一次本机云上传（--sync，--no-sync 关闭）；只有本机是活跃设备
 // 时才会上传，被暂停的机器会打印跳过原因。
+//
+// 计划任务常在开机后立即执行，本地 dashboard 服务可能尚未监听：脚本会先等待
+// 其就绪再继续（上限 --wait-minutes，默认 2 分钟）。
 //
 // 凭据直接从本地 dashboard 服务（默认 127.0.0.1:7681）的已登录会话换取，
 // 不落盘、不打印。
@@ -41,6 +44,7 @@ function usage() {
     "  --dry-run          只打印计划，不调用任何修改接口",
     "  --sync             轮换后自动上传本机待同步数据（默认开启）",
     "  --no-sync          关闭自动上传，只切换设备槽位",
+    "  --wait-minutes <n> 等待本地 dashboard 就绪的上限分钟数（默认 2，0 表示不等待）",
     "  --server <url>     本地 dashboard 地址（默认 " + DEFAULT_SERVER + "）",
     "  --state <path>     状态文件路径（默认 ~/.tokentracker/tracker/" + STATE_FILE + "）",
     "  -h, --help         显示本帮助",
@@ -56,6 +60,7 @@ function parseArgs(argv) {
     force: false,
     dryRun: false,
     sync: true,
+    waitMinutes: 2,
     server: DEFAULT_SERVER,
     statePath: null,
     help: false,
@@ -70,6 +75,7 @@ function parseArgs(argv) {
     else if (token === "--dry-run") args.dryRun = true;
     else if (token === "--sync") args.sync = true;
     else if (token === "--no-sync") args.sync = false;
+    else if (token === "--wait-minutes") args.waitMinutes = Number(argv[++i]);
     else if (token === "--server") args.server = String(argv[++i] || "");
     else if (token === "--state") args.statePath = argv[++i] || null;
     else if (token === "-h" || token === "--help") args.help = true;
@@ -77,6 +83,9 @@ function parseArgs(argv) {
   }
   if (args.everyDays !== null && (!Number.isFinite(args.everyDays) || args.everyDays < 1)) {
     throw new Error("--every-days 必须是 >= 1 的数字");
+  }
+  if (!Number.isFinite(args.waitMinutes) || args.waitMinutes < 0) {
+    throw new Error("--wait-minutes 必须是 >= 0 的数字");
   }
   if (Boolean(args.evenDevice) !== Boolean(args.oddDevice)) {
     throw new Error("--parity-even 与 --parity-odd 必须同时提供");
@@ -156,6 +165,30 @@ function decodeJwtSub(token) {
   } catch {
     return "";
   }
+}
+
+// 开机竞态：00:10/00:20 的计划任务可能跑在 autostart 的 dashboard 服务之前，
+// 在上限分钟内轮询只读的 /api/local-auth；超时只告警不中断，让后续请求报出
+// 具体错误。
+async function waitForLocalServer(server, waitMinutes) {
+  const probe = async () => {
+    try {
+      const res = await fetch(`${server}/api/local-auth`, { signal: AbortSignal.timeout(2_000) });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  };
+  const deadline = Date.now() + waitMinutes * 60_000;
+  let ready = await probe();
+  while (!ready && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    ready = await probe();
+  }
+  if (!ready) {
+    console.error(`[rotate-cloud-devices] 本地服务 ${server} 未在 ${waitMinutes} 分钟内就绪，继续执行`);
+  }
+  return ready;
 }
 
 // 用本地服务持有的登录态换一次设备会话。本机被暂停时服务端会返回
@@ -314,6 +347,7 @@ async function main() {
   try {
     const state = readJson(statePath);
     const everyDays = args.everyDays ?? (Number(state?.everyDays) >= 1 ? Number(state.everyDays) : 1);
+    await waitForLocalServer(args.server, args.waitMinutes);
     const session = await resolveCloudSession(args.server);
     const listing = await billingRequest(session, "devices");
     const machines = Array.isArray(listing?.machines) ? listing.machines : [];
@@ -466,15 +500,19 @@ async function main() {
   }
 }
 
-main().catch(async (error) => {
-  console.error(`[rotate-cloud-devices] ${error.message}`);
-  if (error.detail) console.error(JSON.stringify(error.detail));
-  // 计划任务下没有可见控制台，失败原因必须落到日志文件里。
-  try {
-    const { trackerDir } = await resolveTrackerPaths();
-    fs.appendFileSync(path.join(trackerDir, LOG_FILE), `[${new Date().toISOString()}] 失败: ${error.message}\n`, "utf8");
-  } catch {
-    /* 日志不可写时只保留 stderr */
-  }
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch(async (error) => {
+    console.error(`[rotate-cloud-devices] ${error.message}`);
+    if (error.detail) console.error(JSON.stringify(error.detail));
+    // 计划任务下没有可见控制台，失败原因必须落到日志文件里。
+    try {
+      const { trackerDir } = await resolveTrackerPaths();
+      fs.appendFileSync(path.join(trackerDir, LOG_FILE), `[${new Date().toISOString()}] 失败: ${error.message}\n`, "utf8");
+    } catch {
+      /* 日志不可写时只保留 stderr */
+    }
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { decodeJwtSub, waitForLocalServer };

@@ -6,7 +6,9 @@
 ## 1. 背景与目标
 
 - TokenTracker 免费 / 已过期档的 Cloud 同步只有一个**活跃设备槽位**
-  （`machine_limit=1`），上传额度是**账号级、每天 1 次**。
+  （`machine_limit=1`），上传额度**按机器槽分别计**：每台设备每天 1 次、UTC 零点重置
+  （见 `migrations/20261003120000_cloud-subscriptions.sql`）。轮换争抢的只是「谁活跃」
+  这一个槽位，两台设备的当日额度互不挤占。
 - 两台机器轮流占用槽位：
   - **偶数日** → `Thunderobot`（machine slot id `ef3e91d5-0440-4305-903d-f1a595e422b6`）
   - **奇数日** → `QI-SHAO-L`（machine slot id `dd8ced79-08cd-4772-8709-1b5aa4b1c235`）
@@ -112,7 +114,7 @@ $action = New-ScheduledTaskAction -Execute "C:\Windows\System32\wscript.exe" `
   -Argument ('//B //NoLogo "' + $vbs + '"')
 $trigger = New-ScheduledTaskTrigger -Daily -At "00:20"
 $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable `
-  -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+  -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 $principal = New-ScheduledTaskPrincipal `
   -UserId "$env:USERDOMAIN\$env:USERNAME" `
@@ -127,6 +129,7 @@ Register-ScheduledTask -TaskName "tokentracker-device-rotate" `
 
 - 必须用 `wscript.exe` + VBS 包裹，直接跑 `.cmd` 或 `.bat` 会弹黑框（任务计划的 `-Hidden` 只隐藏任务，不隐藏窗口）。
 - `-LogonType Interactive`：脚本需要通过本机 7681 服务换取登录态，不能放在 Session 0。
+- `ExecutionTimeLimit` 预留 10 分钟：轮换后默认触发一次云同步（最长 240s）+ 60s 会话桥接 + 开机等待，5 分钟内跑不完会被强杀；已部署的旧任务重跑本节 `Register-ScheduledTask -Force` 即可覆盖。
 - 不需要管理员权限；不要 `Start-Process` 提权。
 
 ## 7. 立即执行一次并验证
@@ -179,6 +182,9 @@ Get-ScheduledTaskInfo -TaskName "tokentracker-device-rotate" | Select-Object Nex
 | `另一个轮换进程正在运行` | 上次运行未结束；等待 5 分钟后重试 |
 | 任务 `LastTaskResult` 非 0 | 看日志末行；常见为服务未启动或登录态失效 |
 | 月末连续两天同一台设备 | 31→1 同奇偶，属按日期奇偶的已知边界 |
+| 日志出现「云同步受限：今日额度已用完」 | 该设备槽当天已上传过，UTC 零点重置后自动恢复，属预期 |
+| 日志出现「云同步跳过：…」 | 今天轮到另一台设备（`cloud_machine_paused` 等），属预期；若原因是 `auth_rejected` 则本机 dashboard 需重新登录 |
+| 日志出现「云同步失败：…」 | 上传失败不回滚已完成的轮换；按日志末行排查，下次轮换会再次补传 |
 
 ## 10. 安全边界（必须遵守）
 
