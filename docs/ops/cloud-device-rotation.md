@@ -112,7 +112,10 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $vbs) | Out-Null
 $vbs = Join-Path $env:USERPROFILE ".tokentracker\rotate-cloud-devices-hidden.vbs"
 $action = New-ScheduledTaskAction -Execute "C:\Windows\System32\wscript.exe" `
   -Argument ('//B //NoLogo "' + $vbs + '"')
-$trigger = New-ScheduledTaskTrigger -Daily -At "00:20"
+$triggers = @(
+  New-ScheduledTaskTrigger -Daily -At "00:20"
+  New-ScheduledTaskTrigger -Daily -At "09:00"
+)
 $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable `
   -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) `
   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -121,7 +124,7 @@ $principal = New-ScheduledTaskPrincipal `
   -LogonType Interactive -RunLevel Limited
 
 Register-ScheduledTask -TaskName "tokentracker-device-rotate" `
-  -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+  -Action $action -Trigger $triggers -Settings $settings -Principal $principal `
   -Description "TokenTracker cloud device slot rotation by local date parity" -Force
 ```
 
@@ -130,6 +133,7 @@ Register-ScheduledTask -TaskName "tokentracker-device-rotate" `
 - 必须用 `wscript.exe` + VBS 包裹，直接跑 `.cmd` 或 `.bat` 会弹黑框（任务计划的 `-Hidden` 只隐藏任务，不隐藏窗口）。
 - `-LogonType Interactive`：脚本需要通过本机 7681 服务换取登录态，不能放在 Session 0。
 - `ExecutionTimeLimit` 预留 10 分钟：轮换后默认触发一次云同步（最长 240s）+ 60s 会话桥接 + 开机等待，5 分钟内跑不完会被强杀；已部署的旧任务重跑本节 `Register-ScheduledTask -Force` 即可覆盖。
+- 第二个每日触发器 **09:00**：上传配额按 UTC 零点（本地 08:00）重置，00:20 的首跑可能因前一 UTC 日配额已被占用而被拒（429）；09:00 在重置后重试一次，当天即可补传，不依赖浏览器打开 dashboard。脚本幂等且带文件锁，一天触发两次安全。
 - 不需要管理员权限；不要 `Start-Process` 提权。
 
 ## 7. 立即执行一次并验证
@@ -182,7 +186,7 @@ Get-ScheduledTaskInfo -TaskName "tokentracker-device-rotate" | Select-Object Nex
 | `另一个轮换进程正在运行` | 上次运行未结束；等待 5 分钟后重试 |
 | 任务 `LastTaskResult` 非 0 | 看日志末行；常见为服务未启动或登录态失效 |
 | 月末连续两天同一台设备 | 31→1 同奇偶，属按日期奇偶的已知边界 |
-| 日志出现「云同步受限：今日额度已用完」 | 该设备槽当天已上传过，UTC 零点重置后自动恢复，属预期 |
+| 日志出现「云同步受限：今日额度已用完」 | 该设备槽当天已上传过，属预期；配额 UTC 零点（本地 08:00）重置，09:00 触发器会自动重试补传 |
 | 日志出现「云同步跳过：…」 | 今天轮到另一台设备（`cloud_machine_paused` 等），属预期；若原因是 `auth_rejected` 则本机 dashboard 需重新登录 |
 | 日志出现「云同步失败：…」 | 上传失败不回滚已完成的轮换；按日志末行排查，下次轮换会再次补传 |
 
