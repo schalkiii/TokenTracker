@@ -174,8 +174,9 @@ time; there is no cap.
    compacts at the `300k_230` profile's 230k input limit; the observed maximum
    was 232,641. The exact compaction rule is inferred from snapshots, not
    documented.
-10. The character-based tokenizer is still an approximation. For short sessions
-    below the cap it can differ from the model's BPE by 10-30%.
+10. The character-based tokenizer is still an approximation. The text-only
+    short sample was +3.4%, tool-heavy sessions are around 5%, and very short
+    sessions can still be worse.
 
 ## Can the system prompt be read?
 
