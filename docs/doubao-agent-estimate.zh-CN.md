@@ -10,7 +10,7 @@
 
 ## 和客户端实测对账
 
-客户端其实算了一份精确账单，随 SSE 以 `context_window_usage` 下发给渲染进程，包含系统提示、消息、技能、工具四项和 `total_window_size`。它不落盘，但可以从运行中的渲染进程内存里只读扫出来。2026-12-09 主 Agent 的快照是：
+客户端其实算了一份精确账单，随 SSE 以 `context_window_usage` 下发给渲染进程，包含系统提示、消息、技能、工具四项和 `total_window_size`。它不是每轮都落盘；工作任务的实时流只能从运行中的渲染进程内存里只读扫出来，但启动器和 COT 库会在 IndexedDB 的 LevelDB 日志里留下副本。2026-12-09 主 Agent 的快照是：
 
 | 部分 | token |
 | --- | ---: |
@@ -21,6 +21,27 @@
 | **合计** | **232,641** |
 
 这里的 `tools` 是工具和子智能体累计的**输出**，不是工具 schema：同一段对话里它随着工具执行从 7k 涨到 155k，子智能体只有 14k。轨迹里本来就包含这些输出，所以估算器只需要额外加系统提示词和技能目录。
+
+## 持久化用量审计
+
+`scripts/doubao-usage-audit.cjs` 只读扫描下面三个 IndexedDB LevelDB 的写前日志，把客户端已经写进去的 `context_window_usage` 原样打印出来：
+
+- `chrome_doubao-general-agent-cot_0`：工作任务 COT 记录
+- `chrome_doubao-launcher_0`：启动器聊天
+- `chrome_doubao-text-picker_0`：划词/文本选择
+
+2026-12-09 在本机读到的样本：
+
+| 来源 | 会话 | 系统 | 消息 | 技能 | 工具 | 合计 | 窗口 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 工作任务 COT | 38439959768998146 | 9,977 | 27,249 | 8,770 | 133,993 | 179,989 | 256,000 |
+| 启动器 round 1 | - | 6,126 | 13,265 | 0 | 0 | 19,391 | 300,000 |
+| 启动器 round 12 | 38453224660465154 | 6,345 | 15,755 | 52 | 54,785 | 76,937 | 256,000 |
+| 划词 | 545195229592322 | 8,132 | 20,886 | 0 | 21,652 | 50,670 | 256,000 |
+
+启动器 round 1 是纯文本短会话：把同一条记录按 UTF-16 解出正文，CJK 12,920 字、ASCII/其他 2,871 字，按当前算法算是 13,718 token，客户端报 13,265，误差 +3.4%。这组样本说明「中文 1 字≈1 token、其他 3.6 字符≈1 token」对短文本是站得住的，不应该按 `bbpe155k` 说明里的 1.7 字/token 去改。
+
+审计脚本只读，不打开数据库写、不改客户端；它只覆盖已经写进 LevelDB 的轮次。工作任务的实时 SSE 仍然只在渲染进程内存里，常驻数据源还是轨迹估算。
 
 ## 唯一能读到的数据：会话轨迹
 
@@ -101,7 +122,7 @@ tokentracker sync
 7. 时间只落到半小时，轨迹本身没有逐条时间戳。
 8. 技能目录按「内置 manifest 全量注入」计算；实测 105 个技能是 9216 token。客户端改目录或描述长度后要重新标定。
 9. 超长会话按 232k 截断。客户端报的窗口是 300k，但 `300k_230` 配置的输入上限约 230k；实测最大值是 232,641。具体压缩规则是从快照反推的，没有文档。
-10. 字符换算法仍是近似；没到上限的短会话，和模型真实 BPE 可能差 10%–30%。
+10. 字符换算法仍是近似；纯文本短会话实测 +3.4%，工具多的会话误差约 5%，没到上限的超短会话仍可能更大。
 
 ## 系统提示词到底能不能读到
 
@@ -134,7 +155,7 @@ tokentracker sync
 
 - `User Data\sdk_storage\log\saman_*.log`、`agent_infra_*.log`：只有事件和路径，没有请求体或用量。
 - `User Data\Tea\tea.db`：埋点数据库，没有 token 字段。
-- `User Data\Default\IndexedDB\chrome_doubao-chat_*`：会话元数据，没有用量。
+- `User Data\Default\IndexedDB\chrome_doubao-chat_*`：会话元数据，没有用量；`chrome_doubao-general-agent-cot_0`、`chrome_doubao-launcher_0`、`chrome_doubao-text-picker_0` 的 LevelDB 日志里有 `context_window_usage` 副本，可用 `scripts/doubao-usage-audit.cjs` 只读审计。
 - `saman_shell_db_storage`、`saman_shell_persistent_storage_v1`：应用配置和缓存，没有用量。
 - `trajectory.jsonl`：完整对话，但没有时间戳和用量。
 

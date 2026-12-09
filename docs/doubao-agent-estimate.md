@@ -14,8 +14,9 @@ does not cover the web chat, and it does not cover the Volcano Ark API.
 
 The client computes an exact bill for every request and streams it to the
 renderer as `context_window_usage` (system prompt, messages, skills, tools and
-`total_window_size`). It is not persisted, but it can be read from the running
-renderer's memory. The 2026-12-09 snapshot for the main agent was:
+`total_window_size`). It is not written for every round; the live work-task stream is only
+readable from the renderer's memory, but the launcher and COT stores keep
+copies in their IndexedDB LevelDB logs. The 2026-12-09 snapshot for the main agent was:
 
 | Part | Tokens |
 | --- | ---: |
@@ -29,6 +30,36 @@ renderer's memory. The 2026-12-09 snapshot for the main agent was:
 conversation it grew from 7k to 155k as tools ran, and a sub-agent had only
 14k. The transcript already contains that output, so the estimator only adds
 the fixed system prompt and skill catalog.
+
+## Persisted usage audit
+
+`scripts/doubao-usage-audit.cjs` read-only scans the write-ahead logs of three
+IndexedDB stores and prints the `context_window_usage` records the client
+already wrote:
+
+- `chrome_doubao-general-agent-cot_0`: work-task COT records
+- `chrome_doubao-launcher_0`: launcher chat
+- `chrome_doubao-text-picker_0`: text picker
+
+Samples read on 2026-12-09:
+
+| Source | Conversation | System | Messages | Skills | Tools | Total | Window |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| work-task COT | 38439959768998146 | 9,977 | 27,249 | 8,770 | 133,993 | 179,989 | 256,000 |
+| launcher round 1 | - | 6,126 | 13,265 | 0 | 0 | 19,391 | 300,000 |
+| launcher round 12 | 38453224660465154 | 6,345 | 15,755 | 52 | 54,785 | 76,937 | 256,000 |
+| text picker | 545195229592322 | 8,132 | 20,886 | 0 | 21,652 | 50,670 | 256,000 |
+
+Launcher round 1 is a text-only short chat. Decoding the same record as UTF-16
+gives 12,920 CJK characters plus 2,871 ASCII/other characters, or 13,718 tokens
+with the current heuristic; the client reports 13,265, a +3.4% error. That
+supports keeping CJK 1 token/char and other 3.6 chars/token; do not switch to
+the 1.7 chars/token guide from the `bbpe155k` tool description.
+
+The audit is read-only: it does not open the database for writing and does not
+touch the client. It only covers rounds already flushed to LevelDB. The live
+work-task SSE still exists only in renderer memory, so the persistent source
+remains the trajectory estimate.
 
 ## The only readable input: session trajectories
 
@@ -187,7 +218,7 @@ detail:
 - `User Data\sdk_storage\log\saman_*.log`, `agent_infra_*.log`: events and
   paths only, no request bodies or usage.
 - `User Data\Tea\tea.db`: telemetry database, no token fields.
-- `User Data\Default\IndexedDB\chrome_doubao-chat_*`: chat metadata, no usage.
+- `User Data\Default\IndexedDB\chrome_doubao-chat_*`: chat metadata, no usage; `chrome_doubao-general-agent-cot_0`, `chrome_doubao-launcher_0` and `chrome_doubao-text-picker_0` keep `context_window_usage` copies in their LevelDB logs, auditable with `scripts/doubao-usage-audit.cjs`.
 - `saman_shell_db_storage`, `saman_shell_persistent_storage_v1`: app config and
   caches, no usage.
 - `trajectory.jsonl`: full conversation, no timestamps and no usage.
