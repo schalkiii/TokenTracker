@@ -241,10 +241,10 @@ test("skill catalog is measured from SKILL.md frontmatter and added to the floor
       estimateDoubaoTextTokens("location: alpha") +
       6;
     assert.equal(estimateDoubaoSkillCatalogTokens(env), entry);
-    assert.equal(resolveDoubaoSystemTokens(env), 8000 + entry);
+    assert.equal(resolveDoubaoSystemTokens(env), 4000 + entry);
     assert.equal(
       resolveDoubaoSystemTokens({ ...env, TOKENTRACKER_DOUBAO_SKILL_CATALOG: "0" }),
-      8000,
+      4000,
     );
 
     const queuePath = path.join(root, "queue.jsonl");
@@ -256,7 +256,58 @@ test("skill catalog is measured from SKILL.md frontmatter and added to the floor
     await parseDoubaoIncremental({ sessionFiles: [filePath], cursors, queuePath, env });
     const [row] = readRows(queuePath);
     // prompt = 8000 + catalog, then the first user message (1 token + 6)
-    assert.equal(row.input_tokens, 8000 + entry + 7);
+    assert.equal(row.input_tokens, 4000 + entry + 7);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sub-agents skip the skill catalog while main agents include it", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-doubao-role-"));
+  const workspace = path.join(root, "workspace");
+  const home = path.join(root, "home");
+  const localAppData = path.join(root, "local");
+  const manifestDir = path.join(localAppData, "Doubao", "Application", "app", "task-mode-resource", "runtime-bundle");
+  fs.mkdirSync(manifestDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(manifestDir, "manifest.json"),
+    JSON.stringify({ skill_meta_list: [{ name: "alpha", description: "处理中文任务" }] }),
+    "utf8",
+  );
+  const env = {
+    TOKENTRACKER_DOUBAO_HOME: workspace,
+    HOME: home,
+    USERPROFILE: home,
+    LOCALAPPDATA: localAppData,
+  };
+  try {
+    const mainFile = writeTrajectory(workspace, "conv-main", "agent-main", [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi" },
+    ]);
+    fs.writeFileSync(path.join(path.dirname(path.dirname(mainFile)), "assignment.md"), "- Role: main\n", "utf8");
+    const subFile = writeTrajectory(workspace, "conv-sub", "agent-sub", [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi" },
+    ]);
+    fs.writeFileSync(path.join(path.dirname(path.dirname(subFile)), "assignment.md"), "- Role: subagent\n", "utf8");
+
+    const entry =
+      estimateDoubaoTextTokens("alpha") +
+      estimateDoubaoTextTokens("处理中文任务") +
+      estimateDoubaoTextTokens("location: alpha") +
+      6;
+    const queuePath = path.join(root, "queue.jsonl");
+    const cursors = {};
+    await parseDoubaoIncremental({ sessionFiles: [mainFile, subFile], cursors, queuePath, env });
+    const rows = readRows(queuePath);
+    // Both rows land in one half-hour bucket, so the bucket holds the sum.
+    // main: 4000 + catalog + "hello" (1+6)
+    // sub:  4000 + "hello" (1+6)
+    assert.equal(rows[0].input_tokens, 4007 + entry + 4007);
+    assert.equal(rows[0].conversation_count, 2);
+    assert.equal(cursors.doubao.files[mainFile].fixedTokens, 4000 + entry);
+    assert.equal(cursors.doubao.files[subFile].fixedTokens, 4000);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

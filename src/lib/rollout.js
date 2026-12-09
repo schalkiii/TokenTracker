@@ -19399,8 +19399,8 @@ async function parseCraftIncremental({
 //
 // We rebuild each model round trip from that transcript: the runtime resends
 // the whole conversation on every turn, so for each `assistant` record the
-// prompt is everything accumulated so far plus a fixed system/tool-schema
-// overhead, and the output is that assistant message plus its tool-call
+// prompt is everything accumulated so far plus the fixed system prompt and
+// skill catalog, and the output is that assistant message plus its tool-call
 // arguments. Tokens are estimated from character composition
 // (CJK ≈ 1 token/char, other text ≈ 1 token per 3.6 chars).
 //
@@ -19423,21 +19423,27 @@ const DOUBAO_WORKSPACE_SEGMENTS = [
   "workspace",
 ];
 const DOUBAO_DEFAULT_MODEL = "doubao-agent";
-// Instructions + tool schemas are assembled server-side: the desktop bundle
-// only carries descriptions for the client-executed tools, so this part cannot
-// be read off disk and stays a floor.
-const DOUBAO_DEFAULT_SYSTEM_TOKENS = 8000;
-// Every installed skill is injected as `name + ~100-char description +
-// location` and resent on every turn. That part IS on disk (bundled manifest
-// plus SKILL.md frontmatter under the skill roots), so measure it.
-const DOUBAO_SKILL_DESC_CHARS = 100;
+// The runtime assembles each request from four parts, and the client reports
+// the exact bill in `context_window_usage`: system prompt, conversation
+// messages, skill catalog and tool/sub-agent output. Measured on 2026-12-09:
+//   system_prompt 4,084 + messages 74,377 + skills 9,216 + tools 144,964
+// `tools` is accumulated tool/sub-agent output, not a schema; the transcript
+// already carries it, so the only fixed part we add is system + skills.
+const DOUBAO_DEFAULT_SYSTEM_TOKENS = 4000;
+// The bundled manifest carries every installed skill; the live request injects
+// it as `name + ~80-char description + location` and resends it every turn.
+// 105 bundled entries at 80 chars reproduce the reported 9,216-skill block.
+// User skill roots are loaded on demand, not injected in this catalog.
+const DOUBAO_SKILL_DESC_CHARS = 80;
 const DOUBAO_SKILL_ENTRY_OVERHEAD = 6;
 const DOUBAO_SKILL_CATALOG_ENV = "TOKENTRACKER_DOUBAO_SKILL_CATALOG";
 // An attached image becomes vision input; ~1k tokens for a typical screenshot.
 const DOUBAO_DEFAULT_IMAGE_TOKENS = 1000;
-// Long sessions get truncated server-side; anything above the window is not
-// actually sent. 0 disables the cap.
-const DOUBAO_DEFAULT_CONTEXT_LIMIT = 256000;
+// `context_window_usage.total_window_size` is 300,000 for the current model,
+// but the request is compacted around the `300k_230` memory profile's 230k
+// input limit. The observed maximum was 232,641; 232k keeps the estimate
+// within 0.3% without pretending the full 300k window is sent.
+const DOUBAO_DEFAULT_CONTEXT_LIMIT = 232000;
 // Role markers, separators and tool-call scaffolding billed per message.
 const DOUBAO_MESSAGE_OVERHEAD_TOKENS = 6;
 const DOUBAO_CHARS_PER_TOKEN = 3.6;
@@ -19501,6 +19507,33 @@ function resolveDoubaoSystemTokens(env = process.env) {
   const raw = Number(env?.TOKENTRACKER_DOUBAO_SYSTEM_TOKENS);
   if (Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
   const catalog = isDoubaoSkillCatalogEnabled(env) ? estimateDoubaoSkillCatalogTokens(env) : 0;
+  return DOUBAO_DEFAULT_SYSTEM_TOKENS + catalog;
+}
+
+// The live request has four parts: system prompt, messages, skill catalog and
+// tool/sub-agent output. Only system + skills are fixed; the role is written to
+// assignment.md next to the transcript. Sub-agents do not get the skill catalog.
+function doubaoAgentRole(filePath) {
+  const assignment = path.join(path.dirname(path.dirname(filePath)), "assignment.md");
+  let raw;
+  try {
+    raw = fssync.readFileSync(assignment, "utf8");
+  } catch {
+    return "main";
+  }
+  const match = raw.match(/^\s*-\s*Role:\s*([A-Za-z_-]+)/m);
+  const role = match ? match[1].trim().toLowerCase() : "";
+  if (role === "subagent" || role === "sub-agent" || role === "sub_agent") return "subagent";
+  return "main";
+}
+
+function resolveDoubaoFixedTokens(env = process.env, role = "main") {
+  const raw = Number(env?.TOKENTRACKER_DOUBAO_SYSTEM_TOKENS);
+  if (Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+  const catalog =
+    role === "subagent" || !isDoubaoSkillCatalogEnabled(env)
+      ? 0
+      : estimateDoubaoSkillCatalogTokens(env);
   return DOUBAO_DEFAULT_SYSTEM_TOKENS + catalog;
 }
 
@@ -19626,6 +19659,7 @@ function estimateDoubaoSkillCatalogTokens(env = process.env) {
   }
 
   let tokens = 0;
+  let sawManifest = false;
   if (manifestPath) {
     try {
       const manifest = JSON.parse(fssync.readFileSync(manifestPath, "utf8"));
@@ -19633,21 +19667,30 @@ function estimateDoubaoSkillCatalogTokens(env = process.env) {
       for (const skill of bundled) {
         tokens += estimateDoubaoSkillEntryTokens(skill?.name, skill?.description);
       }
+      sawManifest = true;
     } catch {}
   }
 
-  for (const root of roots) {
-    let entries;
-    try {
-      entries = fssync.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const meta = doubaoSkillFrontmatter(path.join(root, entry.name, "SKILL.md"));
-      if (!meta || !meta.name) continue;
-      tokens += estimateDoubaoSkillEntryTokens(meta.name, meta.description);
+  // The live catalog is the bundled manifest, not every SKILL.md on disk.
+  // User skill roots are loaded on demand; adding them here overcounted the
+  // 2026-12-09 snapshot by ~3x (29k estimated vs 9.2k reported). Only fall
+  // back to the roots when the manifest is unavailable.
+  if (!sawManifest) {
+    const seen = new Set();
+    for (const root of roots) {
+      let entries;
+      try {
+        entries = fssync.readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const meta = doubaoSkillFrontmatter(path.join(root, entry.name, "SKILL.md"));
+        if (!meta || !meta.name || seen.has(meta.name)) continue;
+        seen.add(meta.name);
+        tokens += estimateDoubaoSkillEntryTokens(meta.name, meta.description);
+      }
     }
   }
 
@@ -19745,16 +19788,12 @@ async function parseDoubaoIncremental({
   const systemTokens = resolveDoubaoSystemTokens(effectiveEnv);
   const imageTokensPerItem = resolveDoubaoImageTokens(effectiveEnv);
   const contextLimit = resolveDoubaoContextLimit(effectiveEnv);
-  // The per-request overhead changed between runs (new skills installed, knob
-  // edited). Shift every stored context by the delta instead of starting over,
-  // so the transcript content already counted stays accounted for exactly once.
-  // Cursors written before this field existed assumed the 8000 default floor.
-  const prevSystemTokens = Number.isFinite(Number(doubaoState.systemTokens))
-    ? Math.floor(Number(doubaoState.systemTokens))
-    : Object.keys(fileStates).length > 0
-      ? DOUBAO_DEFAULT_SYSTEM_TOKENS
-      : null;
-  const systemDelta = prevSystemTokens === null ? 0 : systemTokens - prevSystemTokens;
+  // Fixed per-request overhead is role-specific: a main agent gets the skill
+  // catalog, a sub-agent does not. The first run under the new model re-bases
+  // every stored context from the old single `systemTokens` floor to that
+  // file's role-specific fixed block.
+  const fixedModelVersion = 2;
+  const prevModelVersion = Number(doubaoState.fixedModelVersion) || 1;
   const nowMs = Date.now();
 
   if (files.length === 0) {
@@ -19785,14 +19824,27 @@ async function parseDoubaoIncremental({
 
     const prev =
       fileStates[filePath] && typeof fileStates[filePath] === "object" ? fileStates[filePath] : null;
+    const role = doubaoAgentRole(filePath);
+    const fileFixedTokens = resolveDoubaoFixedTokens(effectiveEnv, role);
     let offset =
       prev && Number.isFinite(Number(prev.offset))
         ? Math.max(0, Math.floor(Number(prev.offset)))
         : 0;
-    let contextTokens =
-      prev && Number.isFinite(Number(prev.contextTokens)) && Number(prev.contextTokens) >= 0
-        ? Math.max(systemTokens, Math.floor(Number(prev.contextTokens)) + systemDelta)
-        : systemTokens;
+    let contextTokens = fileFixedTokens;
+    if (prev && Number.isFinite(Number(prev.contextTokens)) && Number(prev.contextTokens) >= 0) {
+      const prevFixed =
+        Number.isFinite(Number(prev.fixedTokens))
+          ? Math.floor(Number(prev.fixedTokens))
+          : prevModelVersion >= fixedModelVersion
+            ? fileFixedTokens
+            : Number.isFinite(Number(doubaoState.systemTokens))
+              ? Math.floor(Number(doubaoState.systemTokens))
+              : DOUBAO_DEFAULT_SYSTEM_TOKENS;
+      contextTokens = Math.max(
+        fileFixedTokens,
+        Math.floor(Number(prev.contextTokens)) - prevFixed + fileFixedTokens,
+      );
+    }
     // A shrunk file means the runtime rewrote it. Restart the byte cursor but
     // never re-bill the prefix already accounted for: skip every line that ends
     // before the old offset.
@@ -19800,7 +19852,7 @@ async function parseDoubaoIncremental({
     if (prev && stat.size < offset) {
       skipBefore = offset;
       offset = 0;
-      contextTokens = systemTokens;
+      contextTokens = fileFixedTokens;
     }
 
     const { lines, nextOffset } = readDoubaoTrajectoryChunk(filePath, offset, stat);
@@ -19809,6 +19861,8 @@ async function parseDoubaoIncremental({
         ...(prev || {}),
         offset,
         contextTokens,
+        fixedTokens: fileFixedTokens,
+        role,
         lastSeenAt: nowMs,
       };
       continue;
@@ -19884,6 +19938,8 @@ async function parseDoubaoIncremental({
     fileStates[filePath] = {
       offset: nextOffset,
       contextTokens,
+      fixedTokens: fileFixedTokens,
+      role,
       accountedTurns: (Number(prev?.accountedTurns) || 0) + turns,
       lastSeenAt: nowMs,
     };
@@ -19923,6 +19979,7 @@ async function parseDoubaoIncremental({
     ...doubaoState,
     files: capped,
     systemTokens,
+    fixedModelVersion,
     updatedAt,
   };
 

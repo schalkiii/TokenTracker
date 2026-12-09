@@ -570,7 +570,7 @@ async function cmdStatus(argv = []) {
   const doubaoFiles = resolveDoubaoSessionFiles(process.env);
   const doubaoInstalled = doubaoFiles.length > 0;
   const doubaoEstimateEnabled = isDoubaoEstimateEnabled(process.env);
-  // Per-request overhead: instruction/tool floor + the measured skill catalog.
+  // Fixed per-request overhead: system prompt floor + the measured skill catalog.
   const doubaoSystemTokens = resolveDoubaoSystemTokens(process.env);
 
   // Reasonix — passive scan of content-free cumulative telemetry sidecars.

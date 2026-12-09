@@ -10,6 +10,26 @@ source as an **estimate**, and it is **opt-in** (`TOKENTRACKER_DOUBAO_ESTIMATE=1
 The source covers the desktop app's work-task / Agent mode (`agent_mode`). It
 does not cover the web chat, and it does not cover the Volcano Ark API.
 
+## Calibration against the client
+
+The client computes an exact bill for every request and streams it to the
+renderer as `context_window_usage` (system prompt, messages, skills, tools and
+`total_window_size`). It is not persisted, but it can be read from the running
+renderer's memory. The 2026-12-09 snapshot for the main agent was:
+
+| Part | Tokens |
+| --- | ---: |
+| system prompt | 4,084 |
+| messages | 74,377 |
+| skills | 9,216 |
+| tools / sub-agent output | 144,964 |
+| **total** | **232,641** |
+
+`tools` is accumulated tool and sub-agent output, not a schema: in the same
+conversation it grew from 7k to 155k as tools ran, and a sub-agent had only
+14k. The transcript already contains that output, so the estimator only adds
+the fixed system prompt and skill catalog.
+
 ## The only readable input: session trajectories
 
 Every agent run appends to a transcript under:
@@ -35,28 +55,25 @@ Each tool round-trip in Agent mode is a full model request: system prompt, tool
 schemas and the whole conversation so far (including tool output) are re-sent.
 So, per assistant record:
 
-- **input** = fixed overhead + the accumulated conversation up to that turn,
-  truncated at the context window
+- **input** = fixed overhead (system prompt + skill catalog) + the accumulated
+  conversation (messages, tool calls and tool output) up to that turn, capped
+  at the input limit
 - **output** = this assistant message plus its tool-call names and arguments
 - **token conversion** = 1 token per CJK character, 1 token per 3.6 characters
   otherwise
 
 The fixed overhead has two parts:
 
-- **Instructions + tool schema**: assembled server-side and never written to
-  disk. The desktop bundle only contains the client-side tool blurbs (for
-  example the full `create_agent` description), not the main system prompt.
-  This part keeps a conservative floor of 8000 tokens.
-- **Skill catalog**: every installed skill contributes "name + ~100-character
-  description + location" to the system prompt on every request. This part is
-  readable locally, so it is measured: built-in skills come from
-  `skill_meta_list` in the runtime bundle manifest, user skills come from the
-  YAML front matter of each `SKILL.md` under the known skill roots.
+- **System prompt**: assembled server-side and never written to disk. The live
+  snapshot was 4,084 tokens; the estimator uses a 4,000 floor.
+- **Skill catalog**: the bundled manifest's 105 skills, injected as "name +
+  ~80-character description + location" on every request. At 80 characters the
+  measured catalog is 9,229 tokens, matching the reported 9,216. User skill
+  roots are loaded on demand and are not part of this catalog.
 
-On a development machine with a large skill collection the catalog measured
-about 29k tokens, giving roughly 37k tokens of fixed overhead per request. The
-estimator re-measures the catalog on every sync, so the number follows what is
-actually installed.
+On the development machine the fixed overhead is therefore about 13.2k tokens,
+not 37k. The previous version also added every user `SKILL.md`; that overcounted
+the catalog roughly threefold.
 
 ## Enabling it
 
@@ -71,10 +88,10 @@ Optional variables:
 | --- | --- | --- |
 | `TOKENTRACKER_DOUBAO_HOME` | Workspace root (another user profile, another machine) | `%LOCALAPPDATA%\Doubao\User Data\Default\.doubao\agent_mode\workspace` |
 | `TOKENTRACKER_DOUBAO_MODEL` | Model name written to the queue | `doubao-agent` |
-| `TOKENTRACKER_DOUBAO_SYSTEM_TOKENS` | Override the per-request fixed overhead; disables catalog measurement | unset |
-| `TOKENTRACKER_DOUBAO_SKILL_CATALOG` | `0` disables catalog measurement and keeps only the 8000 floor | on |
+| `TOKENTRACKER_DOUBAO_SYSTEM_TOKENS` | Override the fixed overhead (system + catalog); disables catalog measurement | unset |
+| `TOKENTRACKER_DOUBAO_SKILL_CATALOG` | `0` disables catalog measurement and keeps only the 4,000 floor | on |
 | `TOKENTRACKER_DOUBAO_IMAGE_TOKENS` | Tokens per attached image | `1000` |
-| `TOKENTRACKER_DOUBAO_CONTEXT_LIMIT` | Context window cap; `0` disables truncation | `256000` |
+| `TOKENTRACKER_DOUBAO_CONTEXT_LIMIT` | Input cap; `0` disables truncation | `232000` |
 
 Rows are written with `source=doubao` and `model=doubao-agent`. They carry no
 billing relationship: `total_cost_usd` is always 0.
@@ -108,8 +125,8 @@ time; there is no cap.
 
 1. Not billing data. Real invoices include cache hits and server-side tool
    overhead that this cannot reproduce.
-2. The 8000-token instruction/schema floor is a constant, not a measurement;
-   it is the single largest error term.
+2. The 4,000-token system-prompt floor is a constant; the live snapshot was
+   4,084, so the fixed block is within 1%.
 3. Reasoning / thinking tokens are not in the transcript and are not counted,
    so output is understated.
 4. Cache hits are not modeled; everything is priced as uncached input, so input
@@ -119,10 +136,15 @@ time; there is no cap.
 6. Only the `Default` profile directory is scanned.
 7. Time resolution is half an hour because the transcript has no per-record
    timestamps.
-8. The catalog assumes every installed skill is injected into every prompt. If
-   the runtime ever switches to on-demand loading, this will overstate.
-9. Long sessions are truncated at a 256k window. If the runtime actually
-   compacts (summarizes) instead of truncating, long sessions are overstated.
+8. The catalog assumes the bundled manifest is injected in full. The live
+   snapshot confirms 9,216 tokens for 105 skills; re-measure if the client
+   changes the catalog or the description length.
+9. Long sessions are capped at 232k. The client reports a 300k window but
+   compacts at the `300k_230` profile's 230k input limit; the observed maximum
+   was 232,641. The exact compaction rule is inferred from snapshots, not
+   documented.
+10. The character-based tokenizer is still an approximation. For short sessions
+    below the cap it can differ from the model's BPE by 10-30%.
 
 ## Can the system prompt be read?
 
@@ -137,9 +159,9 @@ Partly, but not fully:
   `saman_*` stores contain no request bodies. The `base-*.tar.zst` runtime
   bundle only ships node, python and pwsh; there is no prompt inside.
 
-So the best local accuracy is at the skill-catalog layer, which is the bulk of
-the fixed overhead and is measurable. The rest stays a documented floor, or can
-be overridden with `TOKENTRACKER_DOUBAO_SYSTEM_TOKENS`.
+The live snapshot gives the exact system prompt (4,084), so the fixed block is
+calibrated. The remaining uncertainty is the character tokenizer and the
+client's compaction policy, not the system prompt.
 
 ## Verifying
 
@@ -154,7 +176,7 @@ tokentracker sync
 `status` shows a line such as:
 
 ```
-- Doubao work-task agent: passive ESTIMATE (42 agent transcripts found, enabled, ~37.0k system tokens/request)
+- Doubao work-task agent: passive ESTIMATE (42 agent transcripts found, enabled, ~13.2k system tokens/request)
 ```
 
 ## Why not real numbers
@@ -170,5 +192,6 @@ detail:
   caches, no usage.
 - `trajectory.jsonl`: full conversation, no timestamps and no usage.
 
-Real numbers would require packet capture or patching the client, neither of
-which belongs in a passive reader.
+The live `context_window_usage` is readable from the renderer's memory and was
+used for calibration, but it is not written to disk. A persistent reader still
+has to estimate. Packet capture or patching the client remains out of scope.
