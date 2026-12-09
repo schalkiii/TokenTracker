@@ -245,6 +245,90 @@ function fetchCursorUsageSummary({ cookie, timeoutMs = 30000, fetchImpl = fetch 
   });
 }
 
+function isCursorGrokBot(model) {
+  return typeof model === "string" && /^grok-bot-/i.test(model);
+}
+
+async function fetchCursorGrokBotUsage({
+  accessToken, sinceMs, untilMs, fetchImpl = fetch,
+}) {
+  const signal = AbortSignal.timeout(60000);
+  async function request(method, body = {}) {
+    const response = await fetchImpl(`${CURSOR_RPC_ORIGIN}/aiserver.v1.DashboardService/${method}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+      },
+      body: JSON.stringify(body),
+      signal,
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error(`Cursor ${method} returned ${response.status}`);
+    const result = await response.json();
+    if (!result || typeof result !== "object" || Array.isArray(result) ||
+        "error" in result || "message" in result || "code" in result) {
+      throw new Error(`Invalid Cursor ${method} response`);
+    }
+    return result;
+  }
+  const [{ teams = [] }, { userId }] = await Promise.all([request("GetTeams"), request("GetMe")]);
+  if (!Number.isSafeInteger(userId) || userId <= 0 || !Array.isArray(teams) ||
+      teams.some(team => !Number.isSafeInteger(team?.id) || team.id <= 0)) {
+    throw new Error("Invalid Cursor account membership");
+  }
+  const records = [];
+  const pageSize = 1000;
+  for (const teamId of [null, ...new Set(teams.map(team => team.id))]) {
+    const scope = teamId === null ? {} : { teamId, userId };
+    const pageRequest = page => request("GetFilteredUsageEvents", {
+      ...scope, page, pageSize, startDate: String(sinceMs), endDate: String(untilMs),
+    });
+    const first = await pageRequest(1);
+    const total = first.totalUsageEventsCount ?? (Object.keys(first).length === 0 ? 0 : null);
+    if (!Number.isSafeInteger(total) || total < 0) throw new Error("Invalid Cursor usage event count");
+    const pageCount = Math.max(1, Math.ceil(total / pageSize));
+    function collect(page, number) {
+      const events = page.usageEventsDisplay ?? (total === 0 ? [] : null);
+      if (!Array.isArray(events) || (number > 1 && page.totalUsageEventsCount !== total) ||
+          events.length !== Math.min(pageSize, total - (number - 1) * pageSize)) {
+        throw new Error("Incomplete Cursor usage event pages");
+      }
+      // A repeated billable event can be real. Only complete, stable page sets
+      // are accepted, and all occurrences in them contribute to the total.
+      for (const event of events) {
+        if (!isCursorGrokBot(event?.model)) continue;
+        const timestamp = Number(event.timestamp);
+        if (!Number.isSafeInteger(timestamp)) throw new Error("Invalid Cursor usage timestamp");
+        if (timestamp < sinceMs || timestamp > untilMs) continue;
+        const usage = event.tokenUsage ?? {};
+        const counts = [usage.inputTokens ?? 0, usage.cacheReadTokens ?? 0,
+          usage.cacheWriteTokens ?? 0, usage.outputTokens ?? 0];
+        const cents = usage.totalCents;
+        if (counts.some(n => !Number.isSafeInteger(n) || n < 0) ||
+            (cents !== undefined && (!Number.isFinite(cents) || cents < 0))) {
+          throw new Error("Invalid Cursor Grok Bot usage totals");
+        }
+        const [inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens] = counts;
+        records.push({
+          date: new Date(timestamp).toISOString(),
+          model: event.model,
+          inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens,
+          tokenUsage: { totalCents: cents },
+        });
+      }
+    }
+    collect(first, 1);
+    for (let start = 2; start <= pageCount; start += 6) {
+      const count = Math.min(6, pageCount - start + 1);
+      const pages = await Promise.all(Array.from({ length: count }, (_, i) => pageRequest(start + i)));
+      pages.forEach((page, i) => collect(page, start + i));
+    }
+  }
+  return records;
+}
+
 function readProtoVarint(buffer, offset) {
   let value = 0n;
   let shift = 0n;
@@ -422,7 +506,7 @@ function fetchUrlRaw({ urlStr, cookie, timeoutMs = 30000, fetchImpl = fetch }) {
     signal: AbortSignal.timeout(timeoutMs),
   }).then(async (res) => {
     if (res.status !== 200) {
-      throw new Error(`Cursor API returned ${res.status} from ${urlStr}`);
+      throw new Error(`Cursor API returned ${res.status} after redirect`);
     }
     return res.text();
   }).catch(remapCursorFetchTimeout);
@@ -441,9 +525,27 @@ function fetchUrlRaw({ urlStr, cookie, timeoutMs = 30000, fetchImpl = fetch }) {
  * Known required columns: Date, Model, Input (w/ Cache Write),
  * Input (w/o Cache Write), Cache Read, Output Tokens, Total Tokens, Cost.
  * Optional: Kind, Max Mode.
+ *
+ * An export with rows but without a required column names the missing
+ * columns: reading it as empty would leave Cursor looking like
+ * it tracks nothing, with nothing to say why (#1128). So does an answer that
+ * is not a CSV at all — a sign-in or an error page in HTML or JSON, in one
+ * line or more — without echoing the page. An export with no rows at all is
+ * empty, as before.
  */
+// A CSV's first line names its columns. An answer that opens with markup or a
+// JSON bracket is a page — Cursor's sign-in, or an error — sent in place of the
+// export, however long it is. Said without the page itself, which can be long
+// and is no use to anyone reading the log.
+function assertCursorCsvBody(firstLine) {
+  if (/^\s*[<[{]/.test(firstLine)) {
+    throw new Error("Cursor usage export is not a CSV: the answer looks like a sign-in or error page");
+  }
+}
+
 function parseCursorCsv(csvText) {
   const lines = csvText.split("\n").filter((l) => l.trim().length > 0);
+  if (lines.length > 0) assertCursorCsvBody(lines[0]);
   if (lines.length < 2) return [];
 
   const headerFields = parseCsvLine(lines[0]).map((f) => stripQuotes(f));
@@ -463,10 +565,23 @@ function parseCursorCsv(csvText) {
   const kindIdx = columnIndex.get("Kind");
   const maxModeIdx = columnIndex.get("Max Mode");
 
-  const required = [dateIdx, modelIdx, inputWithIdx, inputWithoutIdx, cacheReadIdx, outputIdx, totalIdx, costIdx];
-  if (required.some((idx) => idx === undefined)) return [];
+  // Cursor has added columns before (Cloud Agent ID, Automation ID). A column
+  // renamed or dropped would otherwise make every export read as empty, and
+  // Cursor would look like it tracks nothing, with nothing to say why (#1128).
+  const missing = Object.entries({
+    "Date": dateIdx, "Model": modelIdx, "Input (w/ Cache Write)": inputWithIdx,
+    "Input (w/o Cache Write)": inputWithoutIdx, "Cache Read": cacheReadIdx,
+    "Output Tokens": outputIdx, "Total Tokens": totalIdx, "Cost": costIdx,
+  }).filter(([, idx]) => idx === undefined).map(([column]) => column);
+  if (missing.length > 0) {
+    throw new Error(
+      `Cursor usage export has no ${missing.join(", ")} column${missing.length > 1 ? "s" : ""}`,
+    );
+  }
 
-  const minFields = Math.max(...required) + 1;
+  const minFields = Math.max(
+    dateIdx, modelIdx, inputWithIdx, inputWithoutIdx, cacheReadIdx, outputIdx, totalIdx, costIdx,
+  ) + 1;
 
   const records = [];
   for (let i = 1; i < lines.length; i++) {
@@ -489,7 +604,8 @@ function parseCursorCsv(csvText) {
       cacheReadTokens: toNum(fields[cacheReadIdx]),
       outputTokens: toNum(fields[outputIdx]),
       totalTokens: toNum(fields[totalIdx]),
-      cost: toFloat(fields[costIdx]),
+      cost: /^\$?\d+(?:\.\d+)?$/.test(stripQuotes(fields[costIdx]).trim())
+        ? Number(stripQuotes(fields[costIdx]).trim().replace(/^\$/, "")) : null,
     };
 
     // Token presence is judged on the component columns (not the Total
@@ -518,12 +634,13 @@ function parseCursorCsv(csvText) {
  * Normalize a Cursor CSV record to TokenTracker's standard token format.
  */
 function normalizeCursorUsage(record) {
+  const { amount, eventCostCoverage } = require("./cost-provenance");
   const inputTokens = Math.max(0, Math.floor(record.inputTokens || 0));
   const cacheWrite = Math.max(0, Math.floor(record.cacheWriteTokens || 0));
   const cacheRead = Math.max(0, Math.floor(record.cacheReadTokens || 0));
   const outputTokens = Math.max(0, Math.floor(record.outputTokens || 0));
   const totalTokens = inputTokens + outputTokens + cacheWrite + cacheRead;
-  return {
+  const result = {
     input_tokens: inputTokens,
     cached_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheWrite,
@@ -543,6 +660,15 @@ function normalizeCursorUsage(record) {
     // token count.
     billable_total_tokens: totalTokens,
   };
+  // The CSV Cost column is paid/export cost, NOT API-equivalent list price.
+  // Only opaque Bot products use this path; preserve subscription metadata.
+  if (/^grok-bot-/.test(String(record.model || "").toLowerCase())) {
+    const cents = amount(record.tokenUsage?.totalCents);
+    const usd = cents === null ? amount(record.cost) : cents / 100;
+    result.cost_coverage = eventCostCoverage(result, usd, cents === null ? "cursor_csv_cost" : "cursor_total_cents");
+    result.total_cost_usd = usd ?? 0;
+  }
+  return result;
 }
 
 function isCursorBillableKind(kind) {
@@ -602,6 +728,8 @@ module.exports = {
   extractCursorAuth,
   extractCursorSessionToken,
   fetchCursorUsageCsv,
+  fetchCursorGrokBotUsage,
+  isCursorGrokBot,
   fetchCursorUsageSummary,
   decodeCursorSandAccessStatus,
   decodeCursorSandUsageStatus,

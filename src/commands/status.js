@@ -71,6 +71,8 @@ const {
   piAgentDirCollidesWithOmp,
   resolvePrimeAgentSessionFiles,
   resolvePrimeAgentDir,
+  resolveDeepaiCodeSessionsDir,
+  resolveDeepaiCodeSessionFiles,
   resolveCraftSessionFiles,
   resolveCraftConfigDir,
   resolveReasonixHome,
@@ -551,6 +553,11 @@ async function cmdStatus(argv = []) {
   const primeAgentInstalled = Boolean(primeAgentDir) && fssync.existsSync(path.join(primeAgentDir, "sessions"));
   const primeAgentFiles = primeAgentInstalled ? resolvePrimeAgentSessionFiles(process.env) : [];
 
+  // DeepAI Code — passive scan of the pi-style sessions it embeds.
+  const deepaiCodeSessionsDir = resolveDeepaiCodeSessionsDir(process.env);
+  const deepaiCodeInstalled = Boolean(deepaiCodeSessionsDir) && fssync.existsSync(deepaiCodeSessionsDir);
+  const deepaiCodeFiles = deepaiCodeInstalled ? resolveDeepaiCodeSessionFiles(process.env) : [];
+
   // Craft Agents — passive scan only (no hooks).
   const craftConfigDir = resolveCraftConfigDir(process.env);
   const craftInstalled = Boolean(craftConfigDir && fssync.existsSync(craftConfigDir));
@@ -856,6 +863,10 @@ async function cmdStatus(argv = []) {
   const opensquillaInstalled = opensquillaDbPaths.length > 0;
   const unslothDbPath = resolveUnslothDbPath(process.env);
   const unslothInstalled = Boolean(unslothDbPath && fssync.existsSync(unslothDbPath));
+  const ollamaProxyConfig = require("../lib/ollama-proxy").readOllamaProxyConfig(trackerDir);
+  // Only envs whose hook is actually in place count as tracked.
+  const { findMlxSitePackages, isMlxHookCurrent } = require("../lib/mlx-hook");
+  const mlxEnvs = findMlxSitePackages({ home }).filter((env) => isMlxHookCurrent(env));
 
   // Devin CLI (Cognition) — passive reader of message_nodes usage metrics.
   const devinDbPath = resolveDevinDbPath(process.env);
@@ -1174,6 +1185,9 @@ async function cmdStatus(argv = []) {
         prime_agent: primeAgentInstalled
           ? { installed: true, files: primeAgentFiles.length }
           : { installed: false },
+        deepai: deepaiCodeInstalled
+          ? { installed: true, files: deepaiCodeFiles.length }
+          : { installed: false },
         craft: craftInstalled
           ? { installed: true, files: craftFiles.length }
           : { installed: false },
@@ -1251,6 +1265,8 @@ async function cmdStatus(argv = []) {
         unsloth: unslothInstalled
           ? { installed: true, detail: unslothDbPath }
           : { installed: false },
+        ollama: { installed: ollamaProxyConfig.enabled, detail: ollamaProxyConfig.upstream },
+        mlx: mlxEnvs.length > 0 ? { installed: true, detail: mlxEnvs.join(" | ") } : { installed: false },
         opensquilla: opensquillaInstalled
           ? { installed: true, detail: opensquillaDbPaths.join(" | ") }
           : { installed: false },
@@ -1379,6 +1395,9 @@ async function cmdStatus(argv = []) {
       primeAgentInstalled
         ? `- Prime Agent: passive reader (${primeAgentFiles.length} session jsonl file${primeAgentFiles.length !== 1 ? "s" : ""} found)`
         : null,
+      deepaiCodeInstalled
+        ? `- DeepAI Code: passive reader (${deepaiCodeFiles.length} session jsonl file${deepaiCodeFiles.length !== 1 ? "s" : ""} found)`
+        : null,
       craftInstalled
         ? `- Craft Agents: passive reader (${craftFiles.length} session jsonl file${craftFiles.length !== 1 ? "s" : ""} found)`
         : null,
@@ -1472,6 +1491,12 @@ async function cmdStatus(argv = []) {
         : null,
       unslothInstalled
         ? `- Unsloth Studio: passive reader (${unslothDbPath})`
+        : null,
+      ollamaProxyConfig.enabled
+        ? "- Ollama: usage proxy on :11434 (`ollama-proxy status` for details)"
+        : null,
+      mlxEnvs.length > 0
+        ? `- MLX-LM: usage hook (${mlxEnvs.length} Python env${mlxEnvs.length !== 1 ? "s" : ""})`
         : null,
       opensquillaInstalled
         ? "- OpenSquilla: passive reader (" + opensquillaDbPaths.join(" | ") + ")"

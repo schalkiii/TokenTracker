@@ -55,6 +55,15 @@ class DashboardViewModel: ObservableObject {
 
     @Published var isLoading = false
     @Published var isSyncing = false
+    /// Claude Code sessions mid-turn (agent-activity.json), drives the pet's working state.
+    @Published private(set) var activeAgentSessions = 0
+    /// Tool the most recent active agent session is using (nil while it thinks).
+    @Published private(set) var agentTool: String?
+    /// Sessions blocked on the user (permission prompt, question, plan approval).
+    @Published private(set) var agentWaitingSessions = 0
+    /// Short working burst after any queue write, for agents without start hooks.
+    @Published private(set) var isAgentBursting = false
+    private var agentBurstTask: Task<Void, Never>?
     @Published var error: String?
     @Published var serverOnline = false
     @Published var lastRefreshed: Date?
@@ -115,6 +124,10 @@ class DashboardViewModel: ObservableObject {
         let selected = LimitsSettingsStore.shared.isVisible("devin")
         lastDevinSelection = selected
         lastHiddenProvidersKey = Self.fetchGateKey()
+        // Reconcile any legacy or out-of-sync widget snapshots on disk right
+        // at startup so users who already selected Remaining see it immediately
+        // even if the first loadAll() returns early (e.g. server down).
+        WidgetSnapshotWriter.syncDisplayMode(LimitsSettingsStore.shared.displayMode.widgetDisplayMode)
         // A cache written while Devin was enabled must not reappear once the
         // user switched it off — strip retained rows before first publish.
         usageLimits = UsageLimitsCache.load()?.applyingDevinSelection(selected)
@@ -123,7 +136,10 @@ class DashboardViewModel: ObservableObject {
         }
         NotificationCenter.default.publisher(for: .nativeSettingsChanged)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.handleDevinSelectionChanged() }
+            .sink { [weak self] _ in
+                self?.handleDevinSelectionChanged()
+                self?.handleLimitsDisplayModeChanged()
+            }
             .store(in: &cancellables)
     }
 
@@ -523,6 +539,24 @@ class DashboardViewModel: ObservableObject {
     /// the menu bar while the popover is closed; a visible popover gets the
     /// normal complete load. Concurrent loads are serialized so an older
     /// response cannot overwrite data fetched after the queue event.
+    var isAgentWorking: Bool { activeAgentSessions > 0 || isAgentBursting }
+
+    func updateAgentActivity(_ summary: AgentActivity.Summary) {
+        if activeAgentSessions != summary.activeSessions { activeAgentSessions = summary.activeSessions }
+        if agentTool != summary.latestTool { agentTool = summary.latestTool }
+        if agentWaitingSessions != summary.waitingSessions { agentWaitingSessions = summary.waitingSessions }
+    }
+
+    func noteAgentBurst() {
+        if !isAgentBursting { isAgentBursting = true }
+        agentBurstTask?.cancel()
+        agentBurstTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(AgentActivity.queueBurstDuration * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.isAgentBursting = false
+        }
+    }
+
     func refreshAfterQueueChange(menuBarSummaries summaries: MenuBarSummarySelection) async {
         await refreshAfterUsagePublication(.localQueue, menuBarSummaries: summaries)
     }
@@ -971,6 +1005,13 @@ class DashboardViewModel: ObservableObject {
             }
         }
         Task { await refreshUsageLimits() }
+    }
+
+    private func handleLimitsDisplayModeChanged() {
+        // Always enqueue against the persisted snapshots: `updateLimitsDisplayMode`
+        // skips writes when every destination already matches, while avoiding a
+        // stale local cache if rapid preference toggles race a full snapshot write.
+        WidgetSnapshotWriter.syncDisplayMode(LimitsSettingsStore.shared.displayMode.widgetDisplayMode)
     }
 
     /// Fetch usage limits, update the display record, and run reset detection.

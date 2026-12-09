@@ -1,3 +1,4 @@
+const { COST_TOKEN_FIELDS, mergeCostCoverage, eventCostCoverage } = require("./cost-provenance");
 const { preserveLegacyClaudeGroups, preserveLegacyClaudePrefix, createBackendResolver, mergeBackendUsage, claudeLines } = require("./claude-backend");
 const { claudeUserIdentity, collectClaudeForkAliases } = require("./claude-user-identity");
 const fs = require("node:fs/promises");
@@ -51,7 +52,7 @@ const {
   devinUsageSql,
   buildDevinUsageEvents,
 } = require("./devin-usage");
-const { USD_TICKS_PER_USD, normalizeGrokUsage } = require("./grok-usage");
+const { USD_TICKS_PER_USD, normalizeGrokUsage, readGrokReportedCost } = require("./grok-usage");
 const { resolveTraeDbPaths, readTraeUsageRows } = require("./trae-db");
 const { normalizeTraeUsage, normalizeTraeModel, traeTimestamp } = require("./trae-usage");
 
@@ -353,7 +354,7 @@ async function parseRolloutIncremental({
   const projectFreshnessNowMs = Date.now();
   const touchedBuckets = new Set();
   const defaultSource = normalizeSourceInput(source) || DEFAULT_SOURCE;
-  preserveCodexModelBuckets(hourlyState, touchedBuckets);
+  await preserveCodexModelBuckets(hourlyState, touchedBuckets, queuePath);
   const syncDiagnostics = diagnostics && typeof diagnostics === "object" ? diagnostics : null;
 
   if (!cursors.files || typeof cursors.files !== "object") {
@@ -1061,6 +1062,7 @@ async function parseClaudeIncremental({
   onProgress,
   source,
   publicRepoResolver,
+  recoverSkippedSdkUsage = false,
 }) {
   await ensureDir(path.dirname(queuePath));
   let filesProcessed = 0;
@@ -1085,7 +1087,30 @@ async function parseClaudeIncremental({
   // (e.g. subagent file created after main session was already parsed).
   const prevHashes = Array.isArray(cursors.claudeHashes) ? cursors.claudeHashes : [];
   const seenMessageHashes = new Set(prevHashes);
+  // Also index bare message.id values so a persisted `msgId:requestId` matches a
+  // later `sdk-cli` copy that only carries message.id (#1167).
+  for (const hash of prevHashes) {
+    const bare = claudeBareMessageId(hash);
+    if (bare) seenMessageHashes.add(bare);
+  }
   const defaultSource = normalizeSourceInput(source) || "claude";
+  const omoResponseIds = new Set(cursors.omo?.claudeResponseIds || []);
+  const hasPendingSdkRecovery = recoverSkippedSdkUsage && files.some((entry) => {
+    const filePath = typeof entry === "string" ? entry : entry?.path;
+    const fileSource = typeof entry === "string"
+      ? defaultSource
+      : normalizeSourceInput(entry?.source) || defaultSource;
+    const cursor = cursors.files?.[filePath];
+    return fileSource === "claude" && cursor?.offset > 0 &&
+      !cursor.duplicateOf && cursor.claudeSdkRecoveryDone !== true;
+  });
+  // Only repair windows whose old usage is provably absent. An older client
+  // may have counted SDK records before #788 and already evicted their IDs.
+  // Do not add guessed deltas to windows that contain accounting history.
+  const occupiedSdkWindows = hasPendingSdkRecovery
+    ? await readOccupiedClaudeSdkWindows([queuePath, projectQueuePath], hourlyState, projectState)
+    : null;
+  let sdkRecoveryDeferred = 0;
   preserveLegacyClaudeGroups(files.filter((entry) =>
     (typeof entry === "string" ? defaultSource : normalizeSourceInput(entry?.source) || defaultSource) === "claude"
   ).map((entry) => typeof entry === "string" ? entry : entry?.path), path.dirname(queuePath));
@@ -1157,6 +1182,8 @@ async function parseClaudeIncremental({
     const prevOffset = sameInode ? prev.offset || 0 : 0;
     const truncated = sameInode && prevOffset > st.size;
     const startOffset = sameInode && !truncated ? prevOffset : 0;
+    const recoverSdkPrefix = occupiedSdkWindows && startOffset > 0 &&
+      fileSource === "claude" && !prev.duplicateOf && prev.claudeSdkRecoveryDone !== true;
 
     if (fileSource === "claude") preserveLegacyClaudePrefix(filePath, path.dirname(queuePath), startOffset);
     let fileId = null;
@@ -1239,7 +1266,7 @@ async function parseClaudeIncremental({
     const projectSettled =
       !projectEnabled || (idle && projectKnownAbsent) || projectContextFresh;
 
-    if (idle && projectSettled) {
+    if (idle && projectSettled && !recoverSdkPrefix) {
       if (cb) {
         cb({
           index: idx + 1,
@@ -1294,6 +1321,8 @@ async function parseClaudeIncremental({
       seenMessageHashes,
       forkAliases,
       backendResolver: fileSource === "claude" ? createBackendResolver(filePath, path.dirname(queuePath)) : null,
+      omoResponseIds,
+      occupiedSdkWindows: recoverSdkPrefix ? occupiedSdkWindows : null,
     });
 
     cursors.files[key] = {
@@ -1301,6 +1330,8 @@ async function parseClaudeIncremental({
       offset: result.endOffset,
       claudeForkIndexed: true,
       updatedAt: new Date().toISOString(),
+      ...(recoverSdkPrefix || startOffset === 0 || prev?.claudeSdkRecoveryDone
+        ? { claudeSdkRecoveryDone: true } : {}),
       ...(fileId ? { fileId, fileIdSize: st.size } : {}),
       ...(projectEnabled
         ? {
@@ -1314,6 +1345,7 @@ async function parseClaudeIncremental({
 
     filesProcessed += 1;
     eventsAggregated += result.eventsAggregated;
+    sdkRecoveryDeferred += result.sdkRecoveryDeferred || 0;
 
     if (cb) {
       cb({
@@ -1343,7 +1375,36 @@ async function parseClaudeIncremental({
   cursors.claudeHashes =
     allHashes.length > 100_000 ? allHashes.slice(allHashes.length - 100_000) : allHashes;
 
-  return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued };
+  return { filesProcessed, eventsAggregated, bucketsQueued, projectBucketsQueued, sdkRecoveryDeferred };
+}
+
+async function readOccupiedClaudeSdkWindows(queuePaths, hourlyState, projectState) {
+  const occupied = new Set();
+  const remember = (source, hour, tokens) => {
+    if (["claude", "claude-mem", "omo"].includes(source) && hour && Number(tokens) > 0) occupied.add(hour);
+  };
+  for (const [key, bucket] of Object.entries(hourlyState.buckets)) {
+    const { source, hourStart } = parseBucketKey(key);
+    remember(source, hourStart, bucket?.totals?.total_tokens);
+  }
+  for (const bucket of Object.values(projectState?.buckets || {})) {
+    remember(bucket?.source, bucket?.hour_start, bucket?.totals?.total_tokens);
+  }
+  for (const queuePath of queuePaths) {
+    if (!queuePath) continue;
+    try {
+      const input = fssync.createReadStream(queuePath);
+      for await (const line of readline.createInterface({ input, crlfDelay: Infinity })) {
+        if (!line.trim()) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { return null; }
+        remember(row?.source, row?.hour_start, row?.total_tokens);
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") return null;
+    }
+  }
+  return occupied;
 }
 
 async function parseGeminiIncremental({
@@ -1564,11 +1625,22 @@ async function parseOpencodeIncremental({
     const inode = st.ino || 0;
     const size = Number.isFinite(st.size) ? st.size : 0;
     const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0;
+    const ctimeMs = Number.isFinite(st.ctimeMs) ? st.ctimeMs : 0;
+    const nlink = Number.isFinite(st.nlink) ? st.nlink : 0;
+    // OpenCode message files are small JSON snapshots. Hash the bytes even
+    // when stat metadata matches because Linux can reuse an inode and preserve
+    // size, mtime, ctime and nlink across a rewrite.
+    const raw = await fs.readFile(filePath).catch(() => null);
+    if (raw === null) continue;
+    const contentHash = crypto.createHash("sha256").update(raw).digest("hex");
     const unchanged =
       prev &&
       prev.inode === inode &&
       prev.size === size &&
       prev.mtimeMs === mtimeMs &&
+      prev.ctimeMs === ctimeMs &&
+      prev.nlink === nlink &&
+      prev.contentHash === contentHash &&
       prev.opencodeForkRepairVersion === 1;
     if (unchanged) {
       filesProcessed += 1;
@@ -1604,6 +1676,7 @@ async function parseOpencodeIncremental({
 
     const result = await parseOpencodeMessageFile({
       filePath,
+      raw,
       messageIndex,
       fingerprintIndex,
       fallbackTotals,
@@ -1621,6 +1694,9 @@ async function parseOpencodeIncremental({
       inode,
       size,
       mtimeMs,
+      ctimeMs,
+      nlink,
+      contentHash,
       lastTotals: result.lastTotals,
       messageKey: result.messageKey || null,
       opencodeForkRepairVersion: 1,
@@ -3142,27 +3218,32 @@ async function parseClaudeFile({
   seenMessageHashes,
   forkAliases,
   backendResolver,
+  omoResponseIds,
+  occupiedSdkWindows,
 }) {
   const st = fileStat || (await fs.stat(filePath).catch(() => null));
   if (!st || !st.isFile()) return { endOffset: startOffset, eventsAggregated: 0 };
 
   const endOffset = st.size;
-  if (startOffset >= endOffset) return { endOffset, eventsAggregated: 0 };
+  if (startOffset >= endOffset && !occupiedSdkWindows) return { endOffset, eventsAggregated: 0 };
 
   let eventsAggregated = 0;
+  let sdkRecoveryDeferred = 0;
   // Separator-agnostic: WSL installs are scanned over \\wsl$ UNC paths where
   // path.join produces backslashes, and a forward-slash-only check would
   // misclassify subagent transcripts as main sessions (#307).
   const isMainSession = !/[\\/]subagents[\\/]/.test(filePath);
   let byteOffset = startOffset;
-  for await (const { line, start: lineStart, end } of claudeLines(filePath, startOffset, endOffset)) {
-    byteOffset = end;
+  const readOffset = occupiedSdkWindows ? 0 : startOffset;
+  for await (const { line, start: lineStart, end } of claudeLines(filePath, readOffset, endOffset)) {
+    byteOffset = Math.max(byteOffset, end);
+    const historical = lineStart < startOffset;
     if (!line) continue;
 
     // Count user-typed messages as conversations (main sessions only).
     // Exclude tool_result messages — those are auto-generated by tool calls,
     // not manually typed by the user. Only count messages with a "text" block.
-    if (isMainSession && line.includes('"type":"user"')) {
+    if (!historical && isMainSession && line.includes('"type":"user"')) {
       let userObj;
       try {
         userObj = JSON.parse(line);
@@ -3201,13 +3282,15 @@ async function parseClaudeFile({
       continue;
     }
 
-    if (isOmOClaudeSdkMirror(obj)) continue;
+    const responseId = normalizeModelInput(obj?.message?.id);
+    if (responseId && omoResponseIds?.has(responseId)) continue;
+    if (historical && !wasSkippedByClaudeSdkFilter(obj)) continue;
 
     const usage = obj?.message?.usage || obj?.usage;
     if (!usage || typeof usage !== "object") continue;
 
-    const dedupHash = seenMessageHashes ? claudeMessageDedupKey(obj) : null;
-    if (dedupHash && seenMessageHashes.has(dedupHash)) continue;
+    const dedupKeys = seenMessageHashes ? claudeMessageDedupKeys(obj) : [];
+    if (dedupKeys.some((key) => seenMessageHashes.has(key))) continue;
 
     const model = normalizeModelInput(obj?.message?.model || obj?.model) || DEFAULT_MODEL;
     const tokenTimestamp = typeof obj?.timestamp === "string" ? obj.timestamp : null;
@@ -3216,13 +3299,18 @@ async function parseClaudeFile({
     const delta = normalizeClaudeUsage(usage);
     if (!delta || isAllZeroUsage(delta)) continue;
 
-    if (dedupHash) seenMessageHashes.add(dedupHash);
+    const bucketStart = toUtcHalfHourStart(tokenTimestamp);
+    if (!bucketStart) continue;
+    if (historical && (!responseId || Date.parse(tokenTimestamp) < CLAUDE_SDK_FILTER_RELEASE_MS ||
+        occupiedSdkWindows.has(bucketStart))) {
+      sdkRecoveryDeferred += 1;
+      continue;
+    }
+
+    for (const key of dedupKeys) seenMessageHashes.add(key);
     delta.conversation_count = 0;
     const backend = backendResolver?.(obj, lineStart, byteOffset);
     if (backend) delta.backend_usage = [{ ...delta, ...backend }];
-
-    const bucketStart = toUtcHalfHourStart(tokenTimestamp);
-    if (!bucketStart) continue;
 
     const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
     addTotals(bucket.totals, delta);
@@ -3241,7 +3329,7 @@ async function parseClaudeFile({
     eventsAggregated += 1;
   }
 
-  return { endOffset: byteOffset, eventsAggregated };
+  return { endOffset: byteOffset, eventsAggregated, sdkRecoveryDeferred };
 }
 
 async function parseGeminiFile({
@@ -3374,6 +3462,7 @@ async function parseGeminiFile({
 
 async function parseOpencodeMessageFile({
   filePath,
+  raw: rawInput = null,
   messageIndex,
   fingerprintIndex,
   fallbackTotals,
@@ -3397,7 +3486,11 @@ async function parseOpencodeMessageFile({
       ? fallbackEntry.lastTotals
       : legacyTotals;
 
-  const raw = await fs.readFile(filePath, "utf8").catch(() => "");
+  const raw = rawInput === null
+    ? await fs.readFile(filePath, "utf8").catch(() => "")
+    : Buffer.isBuffer(rawInput)
+      ? rawInput.toString("utf8")
+      : String(rawInput);
   if (!raw.trim()) {
     return {
       messageKey: fallbackKey,
@@ -3521,6 +3614,30 @@ async function parseOpencodeMessageFile({
   };
 }
 
+// Recover the latest per-model rows for legacy groups that were already split
+// in the queue. A cursor can still contain an older, partial split (#1130).
+async function readLegacyCodexRows(queuePath, legacyGroups) {
+  const groups = new Map();
+  if (!legacyGroups.size) return groups;
+  const stream = fssync.createReadStream(queuePath);
+  try {
+    for await (const { line, terminated } of physicalJsonlRecords(stream)) {
+      if (!line || !terminated) continue;
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row?.kind || row?.source !== DEFAULT_SOURCE || !row.hour_start) continue;
+      const hour = toUtcHalfHourStart(row.hour_start);
+      const group = groupBucketKey(DEFAULT_SOURCE, hour);
+      if (!legacyGroups.has(group) || !Number.isFinite(row.total_tokens)) continue;
+      if (!groups.has(group)) groups.set(group, new Map());
+      groups.get(group).set(normalizeModelInput(row.model) || DEFAULT_MODEL, row);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return groups;
+}
+
 // Codex models are observed per rollout/turn. A busier sibling agent in the
 // same half-hour is not evidence for the model of an unnamed request (#927).
 // Re-emit stored buckets once on upgrade, including idle historical groups:
@@ -3532,7 +3649,7 @@ async function parseOpencodeMessageFile({
 // rows (#1052). Re-emitting that flattened unknown invents an `unknown`
 // sibling (and can zero a stale alignedModel) beside the named rows. Skip
 // re-emit for those flattened legacy groups; clear the marker only.
-function preserveCodexModelBuckets(hourlyState, touchedBuckets) {
+async function preserveCodexModelBuckets(hourlyState, touchedBuckets, queuePath) {
   const upgrading = hourlyState.modelAttributionPolicy?.codex !== "observed";
   const groupQueued =
     hourlyState.groupQueued && typeof hourlyState.groupQueued === "object"
@@ -3567,11 +3684,23 @@ function preserveCodexModelBuckets(hourlyState, touchedBuckets) {
     if (!entry || !entry.named) flattenedLegacyGroups.add(groupKey);
   }
 
+  const queued = await readLegacyCodexRows(queuePath, legacyGroups);
+  const restored = new Set();
+  for (const [group, rows] of queued) {
+    if (Array.from(rows).some(([model, row]) => model !== DEFAULT_MODEL && row.total_tokens > 0)) {
+      restored.add(group);
+    }
+  }
+
   for (const [key, bucket] of Object.entries(hourlyState.buckets || {})) {
     const parsed = parseBucketKey(key);
     if (parsed.source !== DEFAULT_SOURCE || !bucket?.totals) continue;
     const groupKey = groupBucketKey(parsed.source, parsed.hourStart);
     const legacy = legacyGroups.has(groupKey);
+    if (restored.has(groupKey)) {
+      delete hourlyState.buckets[key];
+      continue;
+    }
     if (flattenedLegacyGroups.has(groupKey)) continue;
     if (!upgrading && !legacy) continue;
     bucket.queuedKey = null;
@@ -3579,6 +3708,18 @@ function preserveCodexModelBuckets(hourlyState, touchedBuckets) {
     touchedBuckets.add(key);
   }
   for (const groupKey of legacyGroups) {
+    if (restored.has(groupKey)) {
+      const hour = groupKey.slice(DEFAULT_SOURCE.length + BUCKET_SEPARATOR.length);
+      for (const [model, row] of queued.get(groupKey)) {
+        const bucket = getHourlyBucket(hourlyState, DEFAULT_SOURCE, model, hour);
+        bucket.totals = cloneTotals(row);
+        const key = totalsKey(bucket.totals);
+        if (row.usage_precision) bucket.usage_precision = row.usage_precision;
+        bucket.queuedKey = row.usage_precision ? `${key}|${row.usage_precision}` : key;
+      }
+      delete groupQueued[groupKey];
+      continue;
+    }
     if (flattenedLegacyGroups.has(groupKey)) {
       delete groupQueued[groupKey];
       continue;
@@ -3720,6 +3861,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: zeroTotals.total_tokens,
           billable_total_tokens: zeroTotals.billable_total_tokens,
           total_cost_usd: zeroTotals.total_cost_usd,
+          ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
           conversation_count: zeroTotals.conversation_count,
         }));
       }
@@ -3741,6 +3883,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: totals.total_tokens,
           billable_total_tokens: totals.billable_total_tokens ?? totals.total_tokens,
           total_cost_usd: totals.total_cost_usd || 0,
+          ...(totals.cost_coverage ? { cost_coverage: totals.cost_coverage } : {}),
           usage_precision: usagePrecision || undefined,
           ...prioritySubsetOf(totals),
           ...(totals.backend_usage ? { backend_usage: totals.backend_usage } : {}),
@@ -3775,6 +3918,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
             total_tokens: zeroTotals.total_tokens,
             billable_total_tokens: zeroTotals.billable_total_tokens,
             total_cost_usd: zeroTotals.total_cost_usd,
+            ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
             conversation_count: zeroTotals.conversation_count,
           }),
         );
@@ -3799,6 +3943,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
               total_tokens: zeroTotals.total_tokens,
               billable_total_tokens: zeroTotals.billable_total_tokens,
               total_cost_usd: zeroTotals.total_cost_usd,
+              ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
               conversation_count: zeroTotals.conversation_count,
             }),
           );
@@ -3829,6 +3974,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
             total_tokens: totals.total_tokens,
             billable_total_tokens: totals.billable_total_tokens ?? totals.total_tokens,
             total_cost_usd: totals.total_cost_usd || 0,
+            ...(totals.cost_coverage ? { cost_coverage: totals.cost_coverage } : {}),
             usage_precision: usagePrecision || undefined,
             ...prioritySubsetOf(totals),
             ...(totals.backend_usage ? { backend_usage: totals.backend_usage } : {}),
@@ -3861,6 +4007,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: zeroTotals.total_tokens,
           billable_total_tokens: zeroTotals.billable_total_tokens,
           total_cost_usd: zeroTotals.total_cost_usd,
+          ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
           conversation_count: zeroTotals.conversation_count,
         }),
       );
@@ -3885,6 +4032,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
             total_tokens: zeroTotals.total_tokens,
             billable_total_tokens: zeroTotals.billable_total_tokens,
             total_cost_usd: zeroTotals.total_cost_usd,
+            ...(zeroTotals.cost_coverage ? { cost_coverage: zeroTotals.cost_coverage } : {}),
             conversation_count: zeroTotals.conversation_count,
           }),
         );
@@ -3911,6 +4059,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
         total_tokens: unknownBucket.totals.total_tokens,
         billable_total_tokens: unknownBucket.totals.billable_total_tokens ?? unknownBucket.totals.total_tokens,
         total_cost_usd: unknownBucket.totals.total_cost_usd || 0,
+        ...(unknownBucket.totals.cost_coverage ? { cost_coverage: unknownBucket.totals.cost_coverage } : {}),
         usage_precision: usagePrecision || undefined,
         ...prioritySubsetOf(unknownBucket.totals),
         ...(unknownBucket.totals.backend_usage ? { backend_usage: unknownBucket.totals.backend_usage } : {}),
@@ -3962,6 +4111,7 @@ async function enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
           total_tokens: group.totals.total_tokens,
           billable_total_tokens: group.totals.billable_total_tokens ?? group.totals.total_tokens,
           total_cost_usd: group.totals.total_cost_usd || 0,
+          ...(group.totals.cost_coverage ? { cost_coverage: group.totals.cost_coverage } : {}),
           ...prioritySubsetOf(group.totals),
           ...(group.totals.backend_usage ? { backend_usage: group.totals.backend_usage } : {}),
           conversation_count: group.totals.conversation_count,
@@ -4021,6 +4171,7 @@ async function enqueueTouchedProjectBuckets({
         total_tokens: totals.total_tokens,
         billable_total_tokens: totals.billable_total_tokens ?? totals.total_tokens,
         total_cost_usd: totals.total_cost_usd || 0,
+        ...(totals.cost_coverage ? { cost_coverage: totals.cost_coverage } : {}),
         conversation_count: totals.conversation_count,
       }),
     );
@@ -4623,6 +4774,7 @@ function prioritySubsetOf(totals) {
 }
 
 function addTotals(target, delta) {
+  mergeCostCoverage(target, delta);
   mergeBackendUsage(target, delta);
   for (const [field] of SPEED_TIER_SUBSET_FIELDS) {
     const value = Number(delta?.[field]) || 0;
@@ -4642,6 +4794,7 @@ function addTotals(target, delta) {
 }
 
 function subtractTotals(target, totals) {
+  mergeCostCoverage(target, totals, -1);
   for (const [field] of PRIORITY_SUBSET_FIELDS) {
     const current = Number(target[field]) || 0;
     if (current <= 0) continue;
@@ -4695,7 +4848,7 @@ function totalsKey(totals) {
   // tier keep their previously persisted queuedKey and are not re-enqueued.
   const priority = PRIORITY_SUBSET_FIELDS.map(([field]) => Number(totals[field]) || 0);
   const ultrafast = ULTRAFAST_SUBSET_FIELDS.map(([field]) => Number(totals[field]) || 0);
-  let key = base;
+  let key = totals.cost_coverage ? base + "|c:" + JSON.stringify(totals.cost_coverage) : base;
   if (priority.some((value) => value > 0)) key += `|p:${priority.join(",")}`;
   if (ultrafast.some((value) => value > 0)) key += `|u:${ultrafast.join(",")}`;
   return key;
@@ -5420,19 +5573,38 @@ function normalizeUsage(u) {
 // backward compatibility for the (msgId, reqId) format already persisted in
 // cursors.claudeHashes (msgId strings don't contain `:`, so the two formats
 // share the same Set without collision).
-// OmO Native routes Anthropic-subscription turns through the Claude Agent SDK,
-// which mirrors the same usage into ~/.claude/projects with entrypoint "sdk-ts"
-// and userType "external". OmO's passive reader already counts those turns
-// under source=omo — skip the mirrored Claude transcript copy (#726).
-function isOmOClaudeSdkMirror(obj) {
+// v1.3.14 introduced #788. Earlier transcript rows could already have been
+// ingested by a build that still counted all Claude Agent SDK hosts.
+const CLAUDE_SDK_FILTER_RELEASE_MS = Date.parse("2026-10-13T13:56:42Z");
+
+function wasSkippedByClaudeSdkFilter(obj) {
   return obj?.entrypoint === "sdk-ts" && obj?.userType === "external";
 }
 
-function claudeMessageDedupKey(obj) {
+function claudeBareMessageId(hash) {
+  if (typeof hash !== "string" || !hash || hash.startsWith("u:")) return null;
+  const colon = hash.indexOf(":");
+  return colon > 0 ? hash.slice(0, colon) : null;
+}
+
+function claudeMessageDedupKeys(obj) {
   const msgId = typeof obj?.message?.id === "string" && obj.message.id ? obj.message.id : null;
-  if (!msgId) return null;
+  if (!msgId) return [];
   const reqId = typeof obj?.requestId === "string" && obj.requestId ? obj.requestId : null;
-  return reqId ? `${msgId}:${reqId}` : msgId;
+  return reqId ? [`${msgId}:${reqId}`, msgId] : [msgId];
+}
+
+function claudeMessageDedupKey(obj) {
+  return claudeMessageDedupKeys(obj)[0] || null;
+}
+
+function claudeMessageAlreadySeen(seen, keys) {
+  return Boolean(seen) && (keys || []).some((key) => seen.has(key));
+}
+
+function rememberClaudeMessage(seen, keys) {
+  if (!seen) return;
+  for (const key of keys || []) seen.add(key);
 }
 
 function normalizeClaudeUsage(u) {
@@ -7866,6 +8038,42 @@ async function resolveProjectContextForDb({
 
 // ── Cursor (API-based) ──
 
+function mergeCursorGrokBotUsage(csv, events) {
+  const { isCursorGrokBot } = require("./cursor-config");
+  const key = r => JSON.stringify([toUtcHalfHourStart(r.date), r.model.toLowerCase()]);
+  const grouped = records => {
+    const groups = new Map();
+    for (const record of records) {
+      if (!isCursorGrokBot(record.model)) continue;
+      const bucket = key(record);
+      if (!groups.has(bucket)) groups.set(bucket, []);
+      groups.get(bucket).push(record);
+    }
+    return groups;
+  };
+  const csvGroups = grouped(csv);
+  const eventGroups = grouped(events);
+  function tokenBasis(rows) {
+    return ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens"]
+      .map(field => rows.reduce((sum, row) => sum + (row[field] || 0), 0));
+  }
+  const replacements = new Map();
+  for (const [bucket, eventRows] of eventGroups) {
+    const csvRows = csvGroups.get(bucket);
+    // Keep the CSV inventory if the two feeds disagree. The amount belongs to
+    // the Cursor snapshot that reported it, and may cover only part of a bucket.
+    const eventBasis = tokenBasis(eventRows);
+    if (!csvRows || (csvRows.length === eventRows.length &&
+        tokenBasis(csvRows).every((n, i) => n === eventBasis[i]) &&
+        (eventRows.every(row => row.tokenUsage.totalCents !== undefined) ||
+          !csvRows.some(row => row.cost > 0)))) {
+      replacements.set(bucket, eventRows);
+    }
+  }
+  return csv.filter(row => !isCursorGrokBot(row.model) || !replacements.has(key(row)))
+    .concat([...replacements.values()].flat());
+}
+
 /**
  * Incremental parser for Cursor usage data fetched via API.
  *
@@ -7880,6 +8088,7 @@ async function parseCursorApiIncremental({
   queuePath,
   onProgress,
   source,
+  grokBotRecords = [],
 }) {
   await ensureDir(path.dirname(queuePath));
   const defaultSource = normalizeSourceInput(source) || "cursor";
@@ -7893,9 +8102,13 @@ async function parseCursorApiIncremental({
   let latestTs = lastTs;
   let eventsAggregated = 0;
   const cb = typeof onProgress === "function" ? onProgress : null;
+  const { normalizeCursorUsage, isCursorGrokBot } = require("./cursor-config");
+  const previousBotTotals = new Map();
+  const csvRecords = records;
+  records = mergeCursorGrokBotUsage(csvRecords, grokBotRecords);
   const total = records.length;
 
-  if (records.length > 0) {
+  if (csvRecords.length > 0) {
     // Guard (2026-06 audit): only wipe buckets the fetched export can
     // actually rebuild. The wipe-then-refill design assumes the CSV is a
     // FULL-history export; if Cursor ever windows or truncates the export,
@@ -7904,7 +8117,7 @@ async function parseCursorApiIncremental({
     // record onward is identical for full exports and fail-safe for
     // partial ones.
     let earliestBucketStart = null;
-    for (const record of records) {
+    for (const record of csvRecords) {
       if (!record?.date) continue;
       const b = toUtcHalfHourStart(record.date);
       if (b && (!earliestBucketStart || b < earliestBucketStart)) earliestBucketStart = b;
@@ -7916,7 +8129,7 @@ async function parseCursorApiIncremental({
       for (const [key, bucket] of Object.entries(hourlyState.buckets || {})) {
         const parsed = parseBucketKey(key);
         const sourceKey = normalizeSourceInput(parsed.source) || DEFAULT_SOURCE;
-        if (sourceKey !== defaultSource) continue;
+        if (sourceKey !== defaultSource || isCursorGrokBot(parsed.model)) continue;
         if (!bucket?.totals) continue;
         if (parsed.hourStart && parsed.hourStart < earliestBucketStart) continue;
         bucket.totals = initTotals();
@@ -7930,7 +8143,6 @@ async function parseCursorApiIncremental({
     const recordDate = record.date;
     if (!recordDate) continue;
 
-    const { normalizeCursorUsage } = require("./cursor-config");
     const delta = normalizeCursorUsage(record);
     // isAllZeroUsage reads only the token fields, so a request-only row (0
     // tokens across every column — e.g. bot/automation requests, issue #998)
@@ -7946,8 +8158,13 @@ async function parseCursorApiIncremental({
 
     const model = normalizeModelInput(record.model) || DEFAULT_MODEL;
     const bucket = getHourlyBucket(hourlyState, defaultSource, model, bucketStart);
+    const key = bucketKey(defaultSource, model, bucketStart);
+    if (isCursorGrokBot(model) && !touchedBuckets.has(key)) {
+      previousBotTotals.set(key, bucket.totals);
+      bucket.totals = initTotals();
+    }
     addTotals(bucket.totals, delta);
-    touchedBuckets.add(bucketKey(defaultSource, model, bucketStart));
+    touchedBuckets.add(key);
 
     eventsAggregated += 1;
 
@@ -7966,6 +8183,17 @@ async function parseCursorApiIncremental({
     }
   }
 
+  for (const [key, prior] of previousBotTotals) {
+    const current = hourlyState.buckets[key].totals;
+    const previousCost = prior.cost_coverage;
+    if (previousCost?.origins.includes("cursor_total_cents") &&
+        !current.cost_coverage?.origins.includes("cursor_total_cents") &&
+        prior.conversation_count === current.conversation_count &&
+        COST_TOKEN_FIELDS.every(field => prior[field] === current[field])) {
+      current.cost_coverage = previousCost;
+      current.total_cost_usd = prior.total_cost_usd;
+    }
+  }
   const bucketsQueued = await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets });
   hourlyState.updatedAt = new Date().toISOString();
   cursors.hourly = hourlyState;
@@ -15045,6 +15273,85 @@ async function parseUnslothIncremental({
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Usage ledgers written by TokenTracker itself for runtimes that keep no
+// history: Ollama (proxy, src/lib/ollama-proxy.js -> ollama-usage.jsonl) and
+// MLX-LM (Python hook, src/lib/mlx-hook.js -> mlx-usage.jsonl).
+//
+// Append-only, one line per response: { at, model, input_tokens,
+// output_tokens, endpoint }. Cursor = byte offset + inode; a replaced or
+// truncated file restarts at 0.
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function parseUsageLedgerIncremental({ source, ledgerPath, cursors, queuePath, onProgress } = {}) {
+  await ensureDir(path.dirname(queuePath));
+  const prior = cursors[source] && typeof cursors[source] === "object" ? cursors[source] : {};
+  let stat = null;
+  try {
+    stat = fssync.statSync(ledgerPath);
+  } catch (_e) {}
+  if (!stat) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  const sameFile = prior.inode === stat.ino && Number(prior.offset) <= stat.size;
+  const start = sameFile ? Number(prior.offset) || 0 : 0;
+  if (start >= stat.size) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+
+  const fd = fssync.openSync(ledgerPath, "r");
+  let text;
+  try {
+    const buffer = Buffer.alloc(stat.size - start);
+    fssync.readSync(fd, buffer, 0, buffer.length, start);
+    text = buffer.toString("utf8");
+  } finally {
+    fssync.closeSync(fd);
+  }
+  // Only consume complete lines; a line still being appended waits for next sync.
+  const lastNewline = text.lastIndexOf("\n");
+  if (lastNewline < 0) return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0 };
+  const consumed = Buffer.byteLength(text.slice(0, lastNewline + 1), "utf8");
+  const lines = text.slice(0, lastNewline).split("\n");
+
+  // Work on a copy: if the queue write below fails, the live cursor state must
+  // not keep totals whose ledger lines will be read again on the next sync.
+  const hourlyState = normalizeHourlyState(cursors?.hourly ? structuredClone(cursors.hourly) : cursors?.hourly);
+  const touchedBuckets = new Set();
+  const cb = typeof onProgress === "function" ? onProgress : null;
+  let recordsProcessed = 0;
+  let eventsAggregated = 0;
+  for (let index = 0; index < lines.length; index++) {
+    recordsProcessed += 1;
+    let row = null;
+    try {
+      row = JSON.parse(lines[index]);
+    } catch (_e) {}
+    const totals = row ? normalizeLocalStudioTokens(row) : null;
+    const bucketStart = row && typeof row.at === "string" ? toUtcHalfHourStart(row.at) : null;
+    const model = row && typeof row.model === "string" ? row.model.trim() : "";
+    if (totals && bucketStart && model) {
+      addTotals(getHourlyBucket(hourlyState, source, model, bucketStart).totals, totals);
+      touchedBuckets.add(bucketKey(source, model, bucketStart));
+      eventsAggregated += 1;
+    }
+    if (cb) {
+      cb({ index: index + 1, total: lines.length, recordsProcessed, eventsAggregated, bucketsQueued: touchedBuckets.size });
+    }
+  }
+
+  const bucketsQueued = await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets });
+  const updatedAt = new Date().toISOString();
+  hourlyState.updatedAt = updatedAt;
+  cursors.hourly = hourlyState;
+  cursors[source] = { inode: stat.ino, offset: start + consumed, updatedAt };
+  return { recordsProcessed, eventsAggregated, bucketsQueued };
+}
+
+function parseOllamaIncremental(options) {
+  return parseUsageLedgerIncremental({ ...options, source: "ollama" });
+}
+
+function parseMlxIncremental(options) {
+  return parseUsageLedgerIncremental({ ...options, source: "mlx" });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // AnythingLLM Desktop (Mintplex Labs)
 //
 // Data: SQLite at
@@ -16970,7 +17277,9 @@ function ompEntryTimestampMs(msg, entry) {
 // records are orders of magnitude smaller.
 const OMP_LIKE_MAX_RECORD_BYTES = 64 * 1024 * 1024;
 
-async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEntry, { recoverReadErrors = false } = {}) {
+const OMP_USAGE_KEY_BYTES = Buffer.from('"usage"');
+
+async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEntry, { mustContain = null, recoverReadErrors = false } = {}) {
   let stream;
   try {
     stream = fssync.createReadStream(filePath, { start: startOffset });
@@ -16983,6 +17292,7 @@ async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEn
     for await (const record of physicalJsonlRecords(stream, {
       invalidUtf8: "record",
       maxRecordBytes,
+      mustContain,
     })) {
       scannedEndOffset += record.physicalBytes;
       if (record.terminated) {
@@ -16990,14 +17300,14 @@ async function scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, onEn
         if (record.oversized || !record.utf8Valid || !record.line || !record.line.trim()) continue;
         let entry;
         try { entry = JSON.parse(record.line); } catch { continue; }
-        onEntry(entry);
+        onEntry(entry, committedEndOffset);
         continue;
       }
       // A final incomplete record may still be in the process of being written.
       if (record.oversized || !record.utf8Valid || !record.line || !record.line.trim()) break;
       let entry;
       try { entry = JSON.parse(record.line); } catch { break; }
-      onEntry(entry);
+      onEntry(entry, scannedEndOffset);
       committedEndOffset = scannedEndOffset;
       break;
     }
@@ -17038,6 +17348,12 @@ async function parseOmpLikeIncremental({
   const providerState =
     cursors[stateKey] && typeof cursors[stateKey] === "object" ? cursors[stateKey] : {};
   const seenIds = new Set(Array.isArray(providerState.seenIds) ? providerState.seenIds : []);
+  const omoResponseIds = stateKey === "omo" ? new Set(providerState.claudeResponseIds || []) : null;
+  // If Claude already ingested the response before OmO wrote its mirror,
+  // keep the original attribution and never add a second copy.
+  const claudeResponseIds = omoResponseIds
+    ? new Set((cursors.claudeHashes || []).map(claudeBareMessageId).filter(Boolean))
+    : null;
   const projectSeenIds = new Set(
     Array.isArray(providerState.projectSeenIds) ? providerState.projectSeenIds : [],
   );
@@ -17107,9 +17423,12 @@ async function parseOmpLikeIncremental({
     // Re-read from start if file shrunk (truncate/rewrite) or inode changed.
     const inodeChanged = typeof prevIno === "number" && prevIno !== stat.ino;
     const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
-    if (stat.size <= startOffset) continue;
+    const indexCommittedPrefix = omoResponseIds && startOffset > 0 && prevIno === stat.ino &&
+      prevEntry.claudeResponseIdsIndexed !== true;
+    if (stat.size <= startOffset && !indexCommittedPrefix) continue;
+    const readOffset = indexCommittedPrefix ? 0 : startOffset;
 
-    const committedEndOffset = await scanOmpLikeTranscript(filePath, startOffset, maxRecordBytes, (entry) => {
+    const committedEndOffset = await scanOmpLikeTranscript(filePath, readOffset, maxRecordBytes, (entry, end) => {
       // First line of each file is type:"session" (header) — skip all
       // non-message records.
       if (!entry || entry.type !== "message") return;
@@ -17124,9 +17443,10 @@ async function parseOmpLikeIncremental({
       // Dedup by top-level entry id (8-char string assigned by oh-my-pi).
       const entryId = typeof entry.id === "string" && entry.id ? entry.id : null;
       if (!entryId) return;
-      if (seenIds.has(entryId)) return;
-
-      recordsProcessed++;
+      const historical = end <= startOffset;
+      const alreadySeen = seenIds.has(entryId);
+      if (historical ? !alreadySeen : alreadySeen) return;
+      if (!historical) recordsProcessed++;
 
       const input = toNonNegativeInt(usage.input);
       const output = toNonNegativeInt(usage.output);
@@ -17148,7 +17468,7 @@ async function parseOmpLikeIncremental({
       // Entries with no resolvable timestamp are skipped — they cannot be
       // placed in a bucket.
       const tsMs = ompEntryTimestampMs(msg, entry);
-      if (tsMs == null) {
+      if (tsMs == null || !Number.isFinite(new Date(tsMs).getTime())) {
         seenIds.add(entryId);
         return;
       }
@@ -17156,6 +17476,18 @@ async function parseOmpLikeIncremental({
       const tsIso = new Date(tsMs).toISOString();
       const bucketStart = toUtcHalfHourStart(tsIso);
       if (!bucketStart) return;
+
+      const responseId = omoResponseIds ? normalizeModelInput(msg.responseId) : null;
+      if (historical) {
+        // Trust only an eligible record in the committed prefix whose entry
+        // identity is still in the original ingestion cursor.
+        if (responseId) omoResponseIds.add(responseId);
+        return;
+      }
+      if (responseId && claudeResponseIds.has(responseId)) {
+        seenIds.add(entryId);
+        return;
+      }
 
       // Use provided totalTokens when available; otherwise sum all components.
       // OmO folds reasoning into output, so the fallback must not add it again.
@@ -17181,6 +17513,7 @@ async function parseOmpLikeIncremental({
       addTotals(bucket.totals, delta);
       touchedBuckets.add(bucketKey(source, model, bucketStart));
       seenIds.add(entryId);
+      if (responseId) omoResponseIds.add(responseId);
       eventsAggregated++;
 
       if (cb) {
@@ -17192,12 +17525,13 @@ async function parseOmpLikeIncremental({
           bucketsQueued: touchedBuckets.size,
         });
       }
-    });
+    }, { mustContain: OMP_USAGE_KEY_BYTES });
 
     fileOffsets[filePath] = {
-      size: committedEndOffset,
+      size: Math.max(startOffset, committedEndOffset),
       mtimeMs: stat.mtimeMs,
       ino: stat.ino,
+      ...(omoResponseIds ? { claudeResponseIdsIndexed: true } : {}),
     };
   }
 
@@ -17240,6 +17574,11 @@ async function parseOmpLikeIncremental({
 
           const entryId = typeof entry.id === "string" && entry.id ? entry.id : null;
           if (!entryId || projectSeenIds.has(entryId)) return;
+          const responseId = omoResponseIds ? normalizeModelInput(msg.responseId) : null;
+          if (responseId && !omoResponseIds.has(responseId) && claudeResponseIds.has(responseId)) {
+            projectSeenIds.add(entryId);
+            return;
+          }
 
           const input = toNonNegativeInt(usage.input);
           const output = toNonNegativeInt(usage.output);
@@ -17290,7 +17629,7 @@ async function parseOmpLikeIncremental({
           addTotals(projectBucket.totals, delta);
           projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
           projectSeenIds.add(entryId);
-        });
+        }, { mustContain: OMP_USAGE_KEY_BYTES });
       }
 
       projectFileOffsets[filePath] = {
@@ -17335,6 +17674,7 @@ async function parseOmpLikeIncremental({
     ...providerState,
     seenIds: cappedSeen,
     fileOffsets,
+    ...(omoResponseIds ? { claudeResponseIds: [...omoResponseIds].slice(-100_000) } : {}),
     ...(projectEnabled
       ? {
           projectSeenIds: cappedProjectSeen,
@@ -17539,6 +17879,93 @@ function resolvePrimeAgentSessionFiles(env = process.env) {
 
 function resolvePrimeAgentDefaultModel() {
   return "prime-agent-unknown";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DeepAI Code (DeepAI's Electron coding agent, ~/.deepai-code) — passive reader
+//
+// DeepAI Code embeds pi and launches it with its own agent directory, so the
+// sessions are plain pi JSONL and reuse the pi-family parser verbatim:
+//   ~/.deepai-code/userdata/deepai/pi/<scope>/sessions/--<cwd>--/<ts>_<id>.jsonl
+//
+// Records carry pi-shaped usage (input excludes cacheRead) and every message is
+// stamped provider:"deepai" with a DeepAI gateway model id (deepseek-v4.1-flash,
+// glm-5.3-flash, deepai-cyber, ...). DeepAI bills these through its own plan and
+// the app always reports usage.cost.total = 0, so the cost block is ignored and
+// normal pricing applies. The app ships signed-release only, so it lands in a
+// userdata dir (`~/.deepai-code/userdata`) rather than a roamed profile.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const DEEPAI_CODE_SOURCE = "deepai";
+
+function resolveDeepaiCodeUserdataDir(env = process.env) {
+  if (env.TOKENTRACKER_DEEPAI_CODE_USERDATA) {
+    return expandHomePath(env.TOKENTRACKER_DEEPAI_CODE_USERDATA.trim(), env);
+  }
+  const home = env.HOME || require("node:os").homedir();
+  if (process.platform === "win32") {
+    return pickWin32ProviderPath({
+      env,
+      nativeValue: path.join(home, ".deepai-code", "userdata"),
+      wslProviderDir: ".deepai-code/userdata",
+    });
+  }
+  return path.join(home, ".deepai-code", "userdata");
+}
+
+// Each embedded pi runtime keeps its own agent dir at
+// <userdata>/deepai/pi/<scope>/ — today only "deepai", but the scope segment
+// is app-owned, so discover them instead of hardcoding one.
+function resolveDeepaiCodeAgentDirs(env = process.env) {
+  if (env.TOKENTRACKER_DEEPAI_CODE_AGENT_DIR) {
+    return [expandHomePath(env.TOKENTRACKER_DEEPAI_CODE_AGENT_DIR.trim(), env)];
+  }
+  const userdataDir = resolveDeepaiCodeUserdataDir(env);
+  if (!userdataDir) return [];
+  const piRoot = path.join(userdataDir, "deepai", "pi");
+  const discovered = [];
+  let entries = [];
+  try { entries = fssync.readdirSync(piRoot, { withFileTypes: true }); } catch { entries = []; }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const agentDir = path.join(piRoot, entry.name);
+    if (fssync.existsSync(path.join(agentDir, "sessions"))) discovered.push(agentDir);
+  }
+  if (discovered.length > 0) {
+    discovered.sort((a, b) => a.localeCompare(b));
+    return discovered;
+  }
+  // No sessions on disk yet — return the canonical path so status can report
+  // it consistently with the other passive providers.
+  return [path.join(piRoot, "deepai")];
+}
+
+function resolveDeepaiCodeSessionsDir(env = process.env) {
+  const agentDirs = resolveDeepaiCodeAgentDirs(env);
+  return agentDirs.length > 0 ? path.join(agentDirs[0], "sessions") : null;
+}
+
+// Same discovery walk as pi/OmO; the agent dirs are DeepAI-owned paths, so the
+// shared helper is reused instead of duplicated.
+function resolveDeepaiCodeSessionFiles(env = process.env) {
+  const files = [];
+  for (const agentDir of resolveDeepaiCodeAgentDirs(env)) {
+    files.push(...collectPiStyleSessionFiles(agentDir));
+  }
+  files.sort((a, b) => a.localeCompare(b));
+  return files;
+}
+
+async function parseDeepaiCodeIncremental(options = {}) {
+  return parsePiLikeIncremental({
+    ...options,
+    // Own state key: DeepAI Code must never share pi's seenIds/offsets, or
+    // alternating syncs between the two roots would drop or replay messages.
+    stateKey: "deepai",
+    resolveSessionFiles: resolveDeepaiCodeSessionFiles,
+    resolveDefaultModel: () => `${DEEPAI_CODE_SOURCE}-unknown`,
+    sourceForProvider: () => DEEPAI_CODE_SOURCE,
+  });
 }
 
 // Pi is a router: the same session can send turns to Anthropic, GitHub
@@ -21210,7 +21637,7 @@ async function parseCopilotAppDbIncremental({
 
 const GROK_ESTIMATED_INPUT_RATIO = 0.8;
 // v5: split cache creation + reasoning correctly and retain reported cost.
-const GROK_CURSOR_VERSION = 5;
+const GROK_CURSOR_VERSION = 6;
 
 function resolveGrokBuildHome(env = process.env) {
   if (env.TOKENTRACKER_GROK_HOME) return env.TOKENTRACKER_GROK_HOME;
@@ -21332,6 +21759,18 @@ function grokSessionIdFor(sess) {
     normalizeModelInput(sess?.sessionId) ||
     (normalizeModelInput(sess?.sessionDir) ? path.basename(sess.sessionDir) : null)
   );
+}
+
+function dedupeGrokBuildSessions(sessions) {
+  const seen = new Set();
+  const deduped = [];
+  for (const sess of Array.isArray(sessions) ? sessions : []) {
+    const sessionId = grokSessionIdFor(sess);
+    if (!sessionId || seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    deduped.push(sess);
+  }
+  return deduped;
 }
 
 function grokModelFromSignals(signals) {
@@ -21496,6 +21935,27 @@ function extractGrokTurnUsageEvents(record, fallbackTimestamp, fallbackModel, li
       if (event) events.push(event);
     }
   }
+  if (events.length > 0) {
+    const parentCost = readGrokReportedCost(usage);
+    const known = events.filter((event) => event.model !== "grok-build-free" && event.cost_coverage?.reported_events > 0);
+    const missing = events.filter((event) => event.model !== "grok-build-free" && !event.cost_coverage?.reported_events);
+    const knownCost = known.reduce((sum, event) => sum + event.total_cost_usd, 0);
+    const tokens = missing.reduce((sum, event) => sum + event.total_tokens, 0);
+    if (parentCost != null && parentCost >= knownCost && tokens > 0) {
+      for (const event of missing) {
+        event.total_cost_usd = (parentCost - knownCost) * event.total_tokens / tokens;
+        event.cost_coverage = eventCostCoverage(event, event.total_cost_usd, "grok_allocated", true);
+      }
+    }
+    if (usage.costIsPartial || usage.usageIsIncomplete || usage.cost_is_partial || usage.usage_is_incomplete) {
+      for (const event of events) {
+        event.total_cost_usd = 0;
+        event.usage_is_incomplete ||= Boolean(usage.usageIsIncomplete || usage.usage_is_incomplete);
+        event.cost_is_partial ||= Boolean(usage.costIsPartial || usage.cost_is_partial);
+        event.cost_coverage = eventCostCoverage(event, null, null);
+      }
+    }
+  }
   if (events.length === 0) {
     const event = normalizeGrokTurnUsage(usage, fallbackModel, timestamp, baseEventId);
     if (event) events.push(event);
@@ -21519,14 +21979,14 @@ function extractGrokContextTokenEvent(record, fallbackTimestamp, lineIndex) {
 async function readGrokUpdateTokenEvents(updatesPath, fallbackTimestamp, prevOffsetEntry, options = {}) {
   const fallbackModel = options.fallbackModel || "grok-build";
   if (!updatesPath) {
-    return { turnEvents: [], contextEvents: [], offsetEntry: null };
+    return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
   }
   let stat;
   try {
     stat = fssync.statSync(updatesPath);
-    if (!stat.isFile()) return { turnEvents: [], contextEvents: [], offsetEntry: null };
+    if (!stat.isFile()) return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
   } catch {
-    return { turnEvents: [], contextEvents: [], offsetEntry: null };
+    return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
   }
 
   // updates.jsonl is append-only. Turn usage is additive per turn_completed, so
@@ -21535,6 +21995,9 @@ async function readGrokUpdateTokenEvents(updatesPath, fallbackTimestamp, prevOff
   const prevSize = Number(prevOffsetEntry?.size) || 0;
   const prevIno = prevOffsetEntry?.ino;
   const inodeChanged = typeof prevIno === "number" && prevIno !== stat.ino;
+  if (options.requireOffset && (!prevOffsetEntry || stat.size < prevSize || inodeChanged)) {
+    return { turnEvents: [], contextEvents: [], offsetEntry: null, readFailed: true };
+  }
   const startOffset = stat.size < prevSize || inodeChanged ? 0 : prevSize;
   const baseOffset = { mtimeMs: stat.mtimeMs, ino: stat.ino };
   if (stat.size <= startOffset) {
@@ -21589,7 +22052,7 @@ async function readGrokUpdateTokenEvents(updatesPath, fallbackTimestamp, prevOff
     // Stream error mid-read: discard partial events and do not advance the
     // offset, so the next sync re-extracts from the same range exactly once
     // instead of double-counting already-parsed turn events.
-    return { turnEvents: [], contextEvents: [], offsetEntry: prevOffsetEntry || null };
+    return { turnEvents: [], contextEvents: [], offsetEntry: prevOffsetEntry || null, readFailed: true };
   }
 
   // When the file does not end on a newline, the final emitted line is a
@@ -21627,6 +22090,18 @@ function mergeGrokUsagePrecision(current, next) {
   if (!current) return next;
   if (!next || current === next) return current;
   return "mixed";
+}
+
+function addGrokBucketTotals(target, delta, historicalRebuildDeferred) {
+  // A v5 bucket's positive cost is a reported amount. Without its source
+  // logs we cannot split that amount by event, so retain the legacy total
+  // until a full rebuild can reconstruct both old and new cost evidence.
+  if (historicalRebuildDeferred && !target.cost_coverage && target.total_cost_usd > 0) {
+    const { cost_coverage: _coverage, ...legacyDelta } = delta;
+    addTotals(target, legacyDelta);
+    return;
+  }
+  addTotals(target, delta);
 }
 
 function clearSourceHourlyBuckets(hourlyState, source) {
@@ -21753,10 +22228,66 @@ async function parseGrokBuildIncremental({
   env = process.env
 } = {}) {
   if (queuePath) await ensureDir(path.dirname(queuePath));
-  const hourlyState = normalizeHourlyState(cursors?.hourly);
   const grokState = cursors.grok && typeof cursors.grok === "object" ? { ...cursors.grok } : {};
+  const originalSessionSnapshots = normalizeGrokSessionSnapshots(grokState);
   const prevVersion = Number(grokState.version) || 0;
-  const needsTurnUsageMigration = prevVersion < GROK_CURSOR_VERSION;
+  const pendingTurnUsageMigration = prevVersion < GROK_CURSOR_VERSION;
+  const projectEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
+  const originalProjectSessionSnapshots = projectEnabled
+    ? normalizeGrokSessionSnapshots({ sessionSnapshots: grokState.projectSessionSnapshots })
+    : {};
+  const previousOffsets = grokState.updateOffsets && typeof grokState.updateOffsets === "object" ? grokState.updateOffsets : {};
+  const sessionList = dedupeGrokBuildSessions(
+    Array.isArray(sessions) && sessions.length > 0 ? sessions : resolveGrokBuildSessions(env),
+  );
+  if (pendingTurnUsageMigration && prevVersion > 0 && sessionList.length === 0) {
+    return { recordsProcessed: 0, eventsAggregated: 0, bucketsQueued: 0, projectBucketsQueued: 0 };
+  }
+  const unavailableSessions = new Set();
+  if (pendingTurnUsageMigration && prevVersion >= 5) {
+    const available = new Set(sessionList.map(grokSessionIdFor));
+    for (const snapshots of [originalSessionSnapshots, originalProjectSessionSnapshots]) {
+      for (const [id, snapshot] of Object.entries(snapshots)) {
+        if (snapshot.totalTokens > 0 && !available.has(id)) unavailableSessions.add(id);
+      }
+    }
+    if (queuePath) {
+      let raw = "";
+      try { raw = await fs.readFile(queuePath, "utf8"); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      const latest = new Map();
+      for (const line of raw.split("\n")) {
+        if (!line.trim()) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { throw new Error("Grok usage rebuild deferred: queue inventory is invalid"); }
+        if (row?.source === "grok") latest.set(bucketKey("grok", row.model || DEFAULT_MODEL, row.hour_start), row);
+      }
+      const queued = [...latest.values()].reduce((sum, row) => sum + normalizeNonNegativeNumber(row.total_tokens), 0);
+      const inventoried = Object.values(originalSessionSnapshots).reduce((sum, snapshot) => sum + normalizeNonNegativeNumber(snapshot.totalTokens), 0);
+      if (queued > inventoried) throw new Error("Grok usage rebuild deferred: prior session inventory is incomplete");
+    }
+    for (const sess of sessionList) {
+      const updatesPath = grokUpdatesPathForSession(sess);
+      const recorded = updatesPath ? previousOffsets[updatesPath] : null;
+      if (!updatesPath || recorded == null || !Number.isFinite(Number(recorded.size))) continue;
+      let size = 0;
+      try { size = (await fs.stat(updatesPath)).size; }
+      catch (error) {
+        if (error.code !== "ENOENT") throw new Error("Grok usage rebuild deferred: a session could not be read");
+        unavailableSessions.add(grokSessionIdFor(sess));
+        continue;
+      }
+      if (size < Number(recorded.size)) {
+        throw new Error("Grok usage rebuild deferred: a previously counted session log is incomplete");
+      }
+    }
+  }
+
+  // Keep v5 bucket baselines and extend them incrementally while old logs are
+  // absent. Leaving the migration pending lets a future complete scan rebuild
+  // the source even if previously counted logs appear under different paths.
+  const historicalRebuildDeferred = unavailableSessions.size > 0;
+  const needsTurnUsageMigration = pendingTurnUsageMigration && !historicalRebuildDeferred;
+  const hourlyState = normalizeHourlyState(pendingTurnUsageMigration ? structuredClone(cursors?.hourly) : cursors?.hourly);
 
   // v3 and earlier treated context-window totalTokens as cumulative spend;
   // v4 still overlapped output/reasoning, discarded cache creation, and ignored
@@ -21767,7 +22298,7 @@ async function parseGrokBuildIncremental({
   // (sessions already counted under the old scanner) still applies.
   let sessionSnapshots;
   if (needsTurnUsageMigration) {
-    const normalized = normalizeGrokSessionSnapshots(grokState);
+    const normalized = originalSessionSnapshots;
     sessionSnapshots = {};
     for (const [sessionId, snapshot] of Object.entries(normalized)) {
       if (!snapshot?.legacySeen) continue;
@@ -21784,17 +22315,12 @@ async function parseGrokBuildIncremental({
     }
     clearSourceHourlyBuckets(hourlyState, "grok");
   } else {
-    sessionSnapshots = normalizeGrokSessionSnapshots(grokState);
+    sessionSnapshots = { ...originalSessionSnapshots };
   }
-  const prevUpdateOffsets =
-    !needsTurnUsageMigration &&
-    grokState.updateOffsets &&
-    typeof grokState.updateOffsets === "object"
-      ? grokState.updateOffsets
-      : {};
+  const prevUpdateOffsets = needsTurnUsageMigration ? {} : previousOffsets;
 
-  const projectEnabled = typeof projectQueuePath === "string" && projectQueuePath.length > 0;
-  const projectState = projectEnabled ? normalizeProjectState(cursors?.projectHourly) : null;
+  const migrateProjectCosts = needsTurnUsageMigration && prevVersion === 5;
+  const projectState = projectEnabled ? normalizeProjectState(pendingTurnUsageMigration ? structuredClone(cursors?.projectHourly) : cursors?.projectHourly) : null;
   const projectTouchedBuckets = projectEnabled ? new Set() : null;
   const projectMetaCache = projectEnabled ? new Map() : null;
   const publicRepoCache = projectEnabled ? new Map() : null;
@@ -21802,31 +22328,36 @@ async function parseGrokBuildIncremental({
   // turn_completed events into project.queue.jsonl without re-appending totals.
   const projectUpdateOffsets =
     projectEnabled &&
+    !migrateProjectCosts &&
     grokState.projectUpdateOffsets &&
     typeof grokState.projectUpdateOffsets === "object"
       ? { ...grokState.projectUpdateOffsets }
       : {};
-  const projectSessionSnapshots = projectEnabled
-    ? normalizeGrokSessionSnapshots({
-        sessionSnapshots: grokState.projectSessionSnapshots,
-      })
-    : {};
+  const originalProjectBucketTokens = projectEnabled
+    ? Object.values(cursors?.projectHourly?.buckets || {}).reduce((sum, bucket) => (
+      bucket?.source === "grok" ? sum + normalizeNonNegativeNumber(bucket.totals?.total_tokens) : sum
+    ), 0)
+    : 0;
+  const projectSessionSnapshots = migrateProjectCosts ? {} : { ...originalProjectSessionSnapshots };
 
-  // Rebuilt from the sessions seen this scan, so entries for deleted session
-  // dirs are pruned and the cursor stays bounded by the on-disk session count.
-  const updateOffsets = {};
+  if (projectEnabled && migrateProjectCosts) {
+    for (const [key, bucket] of Object.entries(projectState.buckets || {})) {
+      if (bucket.source !== "grok") continue;
+      bucket.totals = initTotals();
+      projectTouchedBuckets.add(key);
+    }
+  }
+
+  // Keep offsets for missing v5 logs until their historical rebuild completes.
+  const updateOffsets = historicalRebuildDeferred ? { ...prevUpdateOffsets } : {};
   const touchedBuckets = new Set();
-
-  const sessionList = Array.isArray(sessions) && sessions.length > 0
-    ? sessions
-    : resolveGrokBuildSessions(env);
 
   let eventsAggregated = 0;
 
   for (let index = 0; index < sessionList.length; index++) {
     const sess = sessionList[index];
     const sessionId = grokSessionIdFor(sess);
-    if (!sessionId) {
+    if (!sessionId || unavailableSessions.has(sessionId)) {
       if (onProgress) onProgress({ index: index + 1, total: sessionList.length, bucketsQueued: touchedBuckets.size });
       continue;
     }
@@ -21859,12 +22390,17 @@ async function parseGrokBuildIncremental({
     const pendingBucketDeltas = [];
 
     const updatesPath = grokUpdatesPathForSession(sess);
+    const requireOffset = historicalRebuildDeferred && previousTotal > 0;
     const updates = await readGrokUpdateTokenEvents(
       updatesPath,
       lastActive,
       updatesPath ? prevUpdateOffsets[updatesPath] : null,
-      { fallbackModel: model },
+      { fallbackModel: model, requireOffset },
     );
+    if (needsTurnUsageMigration && prevVersion >= 5 && updates.readFailed && originalSessionSnapshots[sessionId]?.source === "turn_usage") {
+      throw new Error("Grok usage rebuild deferred: a session could not be read");
+    }
+    if (requireOffset && updates.readFailed) continue;
     if (updatesPath && updates.offsetEntry) {
       updateOffsets[updatesPath] = updates.offsetEntry;
     }
@@ -21885,6 +22421,7 @@ async function parseGrokBuildIncremental({
         total_tokens: event.total_tokens,
         billable_total_tokens: event.billable_total_tokens,
         total_cost_usd: event.total_cost_usd,
+        ...(event.cost_coverage ? { cost_coverage: event.cost_coverage } : {}),
         conversation_count: event.conversation_count || 1,
       };
       pendingBucketDeltas.push({ model: eventModel, hourStartStr, delta, usagePrecision: "reported" });
@@ -21944,7 +22481,7 @@ async function parseGrokBuildIncremental({
     if (!legacyBaselineOnly) {
       for (const pending of pendingBucketDeltas) {
         const bucket = getHourlyBucket(hourlyState, "grok", pending.model, pending.hourStartStr);
-        addTotals(bucket.totals, pending.delta);
+        addGrokBucketTotals(bucket.totals, pending.delta, historicalRebuildDeferred);
         bucket.usage_precision = mergeGrokUsagePrecision(
           bucket.usage_precision,
           pending.usagePrecision,
@@ -22017,12 +22554,18 @@ async function parseGrokBuildIncremental({
           let projectLastModel = projectPrevious.model || model;
           const projectPendingDeltas = [];
 
+          const requireProjectOffset = historicalRebuildDeferred && projectPreviousTotal > 0;
           const projectUpdates = await readGrokUpdateTokenEvents(
             updatesPath,
             lastActive,
             updatesPath ? projectUpdateOffsets[updatesPath] : null,
-            { fallbackModel: model },
+            { fallbackModel: model, requireOffset: requireProjectOffset },
           );
+
+          if (migrateProjectCosts && projectUpdates.readFailed && originalSessionSnapshots[sessionId]?.source === "turn_usage") {
+            throw new Error("Grok usage rebuild deferred: a project session could not be read");
+          }
+          if (requireProjectOffset && projectUpdates.readFailed) continue;
 
           for (const event of projectUpdates.turnEvents) {
             projectSawTurnUsage = true;
@@ -22040,6 +22583,8 @@ async function parseGrokBuildIncremental({
               reasoning_output_tokens: event.reasoning_output_tokens,
               total_tokens: event.total_tokens,
               billable_total_tokens: event.billable_total_tokens,
+              total_cost_usd: eventModel === "grok-build-free" ? 0 : event.total_cost_usd || 0,
+              cost_coverage: eventModel === "grok-build-free" ? eventCostCoverage(event, null, null) : event.cost_coverage,
               conversation_count: event.conversation_count || 1,
             };
             projectPendingDeltas.push({ model: eventModel, hourStartStr, delta });
@@ -22102,7 +22647,7 @@ async function parseGrokBuildIncremental({
               pending.hourStartStr,
               projectRef,
             );
-            addTotals(projectBucket.totals, pending.delta);
+            addGrokBucketTotals(projectBucket.totals, pending.delta, historicalRebuildDeferred);
             projectTouchedBuckets.add(
               projectBucketKey(projectKey, "grok", pending.hourStartStr),
             );
@@ -22148,7 +22693,32 @@ async function parseGrokBuildIncremental({
     }
   }
 
-  if (projectEnabled) pruneMissingGrokProjectUpdateOffsets(projectUpdateOffsets);
+  if (projectEnabled && !historicalRebuildDeferred) pruneMissingGrokProjectUpdateOffsets(projectUpdateOffsets);
+
+  if (needsTurnUsageMigration && prevVersion >= 5) {
+    for (const [sessionId, snapshot] of Object.entries(originalSessionSnapshots)) {
+      const previousTokens = normalizeNonNegativeNumber(snapshot.totalTokens);
+      if (previousTokens === 0) continue;
+      if (normalizeNonNegativeNumber(sessionSnapshots[sessionId]?.totalTokens) < previousTokens) {
+        throw new Error("Grok usage rebuild deferred: rebuilt session history is smaller than the prior snapshot");
+      }
+    }
+    if (projectEnabled) {
+      for (const [sessionId, snapshot] of Object.entries(originalProjectSessionSnapshots)) {
+        const previousTokens = normalizeNonNegativeNumber(snapshot.totalTokens);
+        if (previousTokens === 0) continue;
+        if (normalizeNonNegativeNumber(projectSessionSnapshots[sessionId]?.totalTokens) < previousTokens) {
+          throw new Error("Grok usage rebuild deferred: rebuilt project history is smaller than the prior snapshot");
+        }
+      }
+      const rebuiltProjectBucketTokens = Object.values(projectState?.buckets || {}).reduce((sum, bucket) => (
+        bucket?.source === "grok" ? sum + normalizeNonNegativeNumber(bucket.totals?.total_tokens) : sum
+      ), 0);
+      if (rebuiltProjectBucketTokens < originalProjectBucketTokens) {
+        throw new Error("Grok usage rebuild deferred: rebuilt project history is smaller than the prior snapshot");
+      }
+    }
+  }
 
   let bucketsQueued = queuePath
     ? await enqueueTouchedBuckets({ queuePath, hourlyState, touchedBuckets })
@@ -22196,7 +22766,7 @@ async function parseGrokBuildIncremental({
 
   cursors.grok = {
     ...grokState,
-    version: GROK_CURSOR_VERSION,
+    version: historicalRebuildDeferred ? prevVersion : GROK_CURSOR_VERSION,
     sessionSnapshots,
     seenSessions: Object.keys(sessionSnapshots),
     updateOffsets,
@@ -22215,6 +22785,7 @@ async function parseGrokBuildIncremental({
     eventsAggregated,
     bucketsQueued,
     projectBucketsQueued,
+    ...(historicalRebuildDeferred ? { historicalRebuildDeferred } : {}),
   };
 }
 
@@ -22246,36 +22817,36 @@ async function listAntigravitySessionFilesWithStatus(brainDir, knownFiles = null
     return { files: out, complete: false };
   }
 
-  let entries;
-  try {
-    entries = await fs.readdir(brainDir, { withFileTypes: true });
-  } catch (err) {
-    // A missing optional install directory is an authoritative empty inventory
-    // only when it has never contained a tracked session. If it has, the
-    // directory may be temporarily unavailable and must not trigger retraction.
-    return {
-      files: out,
-      complete:
-        err?.code === "ENOENT" &&
-        !Array.from(known).some((filePath) => antigravityPathWithin(filePath, brainDir)),
-    };
-  }
-
   let complete = true;
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const logsDir = path.join(brainDir, entry.name, ".system_generated", "logs");
-    const transcriptPath = path.join(logsDir, "transcript.jsonl");
-    let st;
+  const list = async (dir, within) => {
     try {
-      st = await fs.stat(transcriptPath);
+      return await fs.readdir(dir, { withFileTypes: true });
     } catch (err) {
-      // ENOENT means this session directory currently has no transcript (or
-      // the transcript was deleted). Other errors make the scan incomplete.
-      if (err?.code !== "ENOENT") complete = false;
-      continue;
+      if (err?.code !== "ENOENT" || Array.from(known).some(within)) complete = false;
+      return [];
     }
-    if (st.isFile()) out.push(transcriptPath);
+  };
+  const dbDir = path.join(path.dirname(brainDir), "conversations");
+  const [transcripts, databases] = await Promise.all([
+    list(brainDir, (filePath) => antigravityPathWithin(filePath, brainDir)),
+    list(dbDir, () => false),
+  ]);
+  const sessionIds = new Set(
+    databases.filter((entry) => entry.isFile() && entry.name.endsWith(".db"))
+      .map((entry) => entry.name.slice(0, -3)),
+  );
+  for (const entry of transcripts) {
+    if (!entry.isDirectory()) continue;
+    const transcriptPath = path.join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
+    try {
+      if (await findAntigravityTranscript(transcriptPath)) sessionIds.add(entry.name);
+    } catch (_err) {
+      complete = false;
+    }
+  }
+  for (const id of sessionIds) {
+    // Keep the same cursor when a DB-only session later exports a transcript.
+    out.push(path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl"));
   }
 
   out.sort((a, b) => a.localeCompare(b));
@@ -22326,7 +22897,7 @@ const ANTIGRAVITY_CURSOR_VERSION = 2;
 // Bump when extractAntigravityGenInfo starts reading records it used to
 // discard. Kept apart from the cursor version: a cursor-version mismatch routes
 // to the legacy migration, which treats the cursor as having no per-file ledger.
-const ANTIGRAVITY_EXTRACTOR_REVISION = 1;
+const ANTIGRAVITY_EXTRACTOR_REVISION = 2;
 const ANTIGRAVITY_MAX_CONTRIBUTIONS = 4096;
 
 function hashAntigravityTranscript(buffer) {
@@ -22345,12 +22916,37 @@ function antigravityTranscriptPrefixMatches(buffer, previous) {
   return hashAntigravityTranscript(buffer.subarray(0, previousSize)) === previous.transcriptHash;
 }
 
-async function readAntigravityTranscriptBytes(filePath) {
-  try {
-    return await fs.readFile(filePath);
-  } catch (_error) {
-    return null;
+async function findAntigravityTranscript(filePath) {
+  const candidates = [filePath];
+  if (resolveAntigravityDbPath(filePath) && path.basename(filePath) === "transcript.jsonl") {
+    candidates.push(path.join(path.dirname(filePath), "transcript_full.jsonl"));
   }
+  for (const candidate of candidates) {
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isFile()) return { path: candidate, stat };
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+  }
+  return null;
+}
+
+async function readAntigravityTranscriptBytes(transcript) {
+  if (!transcript) return Buffer.alloc(0);
+  return fs.readFile(transcript.path).catch(() => null);
+}
+
+async function readStableAntigravityTranscript(filePath, transcript) {
+  const bytes = await readAntigravityTranscriptBytes(transcript);
+  const after = await findAntigravityTranscript(filePath);
+  const before = transcript?.stat;
+  if (!bytes || transcript?.path !== after?.path ||
+      bytes.length !== (before?.size || 0) ||
+      ["ino", "size", "mtimeMs", "ctimeMs"].some((key) => before?.[key] !== after?.stat[key])) {
+    throw new Error(`Antigravity transcript changed while being read: ${filePath}`);
+  }
+  return bytes;
 }
 
 async function statAntigravityDatabase(dbPath) {
@@ -22551,7 +23147,7 @@ async function parseAntigravityIncremental({
   const deferredIncompletePaths = new Set();
   let needsFullRebuild = false;
   for (const [filePath, prev] of Object.entries(fileCursors)) {
-    if (!resolveAntigravityDbPath(filePath) || !prev || Number(prev.lastLine || 0) <= 0) {
+    if (!resolveAntigravityDbPath(filePath) || !prev) {
       continue;
     }
     const isLegacy =
@@ -22591,17 +23187,16 @@ async function parseAntigravityIncremental({
         continue;
       }
       const prev = cursors.files[filePath];
-      const st = await fs.stat(filePath).catch(() => null);
+      const transcript = await findAntigravityTranscript(filePath);
+      const st = transcript?.stat;
       const dbPath = resolveAntigravityDbPath(filePath);
       const dbIdentity = await statAntigravityDatabase(dbPath);
-      const sameInode = st && prev.inode === (st.ino || 0);
+      const sameInode = prev.inode === (st?.ino || 0);
+      const bytes = await readAntigravityTranscriptBytes(transcript);
       const transcriptCanAppend =
         sameInode &&
-        (Number.isFinite(st.size) ? st.size : 0) >= Number(prev.size || 0) &&
-        antigravityTranscriptPrefixMatches(
-          await readAntigravityTranscriptBytes(filePath),
-          prev,
-        );
+        antigravityTranscriptPrefixMatches(bytes, prev) &&
+        (!prev.hasNativeSteps || bytes.length === prev.size);
       const sameSource =
         !fileSourceByPath.has(filePath) ||
         (prev.source == null ? defaultSource : prev.source) === fileSourceByPath.get(filePath);
@@ -22652,8 +23247,11 @@ async function parseAntigravityIncremental({
       typeof entry === "string"
         ? defaultSource
         : normalizeSourceInput(entry?.source) || defaultSource;
-    const st = await fs.stat(filePath).catch(() => null);
-    if (!st || !st.isFile()) {
+    const transcript = await findAntigravityTranscript(filePath);
+    const st = transcript?.stat;
+    const dbPath = resolveAntigravityDbPath(filePath);
+    const dbIdentity = await statAntigravityDatabase(dbPath);
+    if (!st && !dbIdentity.dbExists) {
       if (needsFullRebuild) {
         throw new Error(`Antigravity transcript disappeared during rebuild: ${filePath}`);
       }
@@ -22664,10 +23262,10 @@ async function parseAntigravityIncremental({
     if (deferredIncompletePaths.has(key)) continue;
     const prev = fileCursors[key] || null;
 
-    const inode = st.ino || 0;
-    const size = Number.isFinite(st.size) ? st.size : 0;
-    const mtimeMs = Number.isFinite(st.mtimeMs) ? st.mtimeMs : 0;
-    const ctimeMs = Number.isFinite(st.ctimeMs) ? st.ctimeMs : 0;
+    const inode = st?.ino || 0;
+    const size = st?.size || 0;
+    const mtimeMs = st?.mtimeMs || 0;
+    const ctimeMs = st?.ctimeMs || 0;
 
     const isLegacy = Boolean(
       prev &&
@@ -22675,9 +23273,6 @@ async function parseAntigravityIncremental({
           !prev.contributions ||
           typeof prev.contributions !== "object"),
     );
-
-    const dbPath = resolveAntigravityDbPath(filePath);
-    const dbIdentity = await statAntigravityDatabase(dbPath);
 
     const sameInode = prev && prev.inode === inode;
     const sameTranscriptStats =
@@ -22702,20 +23297,7 @@ async function parseAntigravityIncremental({
     const transcriptReadRequired =
       !sameTranscriptStats || !currentVersion || !prev?.transcriptHash || needsFullRebuild;
     if (transcriptReadRequired) {
-      transcriptBytes = await readAntigravityTranscriptBytes(filePath);
-      const afterReadStat = await fs.stat(filePath).catch(() => null);
-      if (
-        !Buffer.isBuffer(transcriptBytes) ||
-        !afterReadStat ||
-        !afterReadStat.isFile() ||
-        (afterReadStat.ino || 0) !== inode ||
-        transcriptBytes.length !== size ||
-        afterReadStat.size !== size ||
-        afterReadStat.mtimeMs !== mtimeMs ||
-        (Number.isFinite(afterReadStat.ctimeMs) ? afterReadStat.ctimeMs : 0) !== ctimeMs
-      ) {
-        throw new Error(`Antigravity transcript changed while being read: ${filePath}`);
-      }
+      transcriptBytes = await readStableAntigravityTranscript(filePath, transcript);
       transcriptHash = hashAntigravityTranscript(transcriptBytes);
       sameTranscriptContent =
         Boolean(
@@ -22842,27 +23424,19 @@ async function parseAntigravityIncremental({
         staleExtractor ||
         !sameSource ||
         projectChanged ||
-        (!sameTranscriptContent && !transcriptCanAppend));
+        (!sameTranscriptContent && (prev.hasNativeSteps || !transcriptCanAppend)));
+    if (needsReconcile && prev.contributionsComplete === false) {
+      // A session can change after the capped-ledger preflight. Retry with a
+      // fresh inventory before replacing totals we cannot fully subtract.
+      continue;
+    }
 
     // Reconciliation reparses the complete transcript. Even when stat metadata
     // looked unchanged, project/SQLite changes can select this path; obtain a
     // stable snapshot here rather than letting parseAntigravityFile silently
     // turn a transient read failure into an empty transcript.
     if (!transcriptBytes && (needsFullRebuild || needsReconcile)) {
-      transcriptBytes = await readAntigravityTranscriptBytes(filePath);
-      const afterReadStat = await fs.stat(filePath).catch(() => null);
-      if (
-        !Buffer.isBuffer(transcriptBytes) ||
-        !afterReadStat ||
-        !afterReadStat.isFile() ||
-        (afterReadStat.ino || 0) !== inode ||
-        transcriptBytes.length !== size ||
-        afterReadStat.size !== size ||
-        afterReadStat.mtimeMs !== mtimeMs ||
-        (Number.isFinite(afterReadStat.ctimeMs) ? afterReadStat.ctimeMs : 0) !== ctimeMs
-      ) {
-        throw new Error(`Antigravity transcript changed while being read: ${filePath}`);
-      }
+      transcriptBytes = await readStableAntigravityTranscript(filePath, transcript);
       transcriptHash = hashAntigravityTranscript(transcriptBytes);
       sameTranscriptContent =
         Boolean(transcriptHash && prev?.transcriptHash === transcriptHash && prev.size === size);
@@ -23042,6 +23616,7 @@ async function parseAntigravityIncremental({
       currentModel: result.currentModel,
       lastPlannerModel: result.lastPlannerModel,
       usageSource: result.usageSource,
+      hasNativeSteps: result.hasNativeSteps,
       dbReadOk: result.dbReadOk !== false,
       contributions: contributionState.contributions,
       contributionsComplete: contributionState.complete,
@@ -23246,6 +23821,53 @@ function resolveAntigravityDbPath(transcriptPath) {
   return path.join(m[1], "conversations", `${m[2]}.db`);
 }
 
+function antigravityReportedTotals(input, output, cached, written, reasoning) {
+  const tokens = (value) => Number.isSafeInteger(value) && value > 0 ? value : 0;
+  const totals = initTotals();
+  totals.input_tokens = tokens(input);
+  totals.cached_input_tokens = tokens(cached);
+  totals.cache_creation_input_tokens = tokens(written);
+  totals.reasoning_output_tokens = Math.min(tokens(output), tokens(reasoning));
+  totals.output_tokens = tokens(output) - totals.reasoning_output_tokens;
+  totals.total_tokens = totals.input_tokens + tokens(output) +
+    totals.cached_input_tokens + totals.cache_creation_input_tokens;
+  totals.billable_total_tokens = totals.total_tokens;
+  totals.conversation_count = 1;
+  return totals.total_tokens > 0 ? totals : null;
+}
+
+function extractAntigravityStepInfo(buffer, sessionId) {
+  try {
+    const fields = findAntigravityProtoFields(buffer);
+    const get = (fields, num) => fields.find((field) => field.num === num)?.val;
+    const reference = get(fields, 20);
+    const generation = reference ? findAntigravityProtoFields(reference) : [];
+    const origin = get(generation, 4)?.toString();
+    if (/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(origin) &&
+        origin.toLowerCase() !== sessionId.toLowerCase()) {
+      return { borrowed: true };
+    }
+    const usage = findAntigravityProtoFields(get(fields, 9));
+    const created = findAntigravityProtoFields(get(fields, 1));
+    const millis = Number(get(created, 1) || 0) * 1000 + Number(get(created, 2) || 0) / 1e6;
+    const reasoning = get(usage, 9) || 0;
+    const visible = get(usage, 10);
+    // Step usage differs from generation metadata. The exported output count
+    // already includes reasoning; keep it separate in TokenTracker's totals.
+    const output = Number.isSafeInteger(visible) && Number.isSafeInteger(reasoning)
+      ? visible + reasoning : get(usage, 3);
+    const totals = antigravityReportedTotals(
+      get(usage, 2), output, get(usage, 5), get(usage, 4), reasoning,
+    );
+    const bucketStart = millis > 0 ? toUtcHalfHourStart(millis) : null;
+    return totals && bucketStart
+      ? { totals, bucketStart, generationIndex: reference ? (get(generation, 3) ?? 0) : null }
+      : null;
+  } catch (_err) {
+    return null;
+  }
+}
+
 function readAntigravityConversationDb(dbPath) {
   if (!dbPath) return null;
   let snapshot = null;
@@ -23265,35 +23887,49 @@ function readAntigravityConversationDb(dbPath) {
   }
   try {
     if (!fssync.existsSync(effectiveDbPath)) return null;
-    const rows = readSqliteJsonRows(
-      effectiveDbPath,
-      "SELECT idx, quote(data) as hex FROM gen_metadata ORDER BY idx",
-      {
-        readOnly: true,
-        throwOnReadFailure: true,
-        maxBuffer: 64 * 1024 * 1024,
-        timeout: 15_000,
-      },
+    const read = (sql) => readSqliteJsonRows(effectiveDbPath, sql, {
+      readOnly: true,
+      throwOnReadFailure: true,
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 15_000,
+    });
+    const schema = read(
+      "SELECT name FROM pragma_table_info('steps') WHERE name IN ('idx','step_type','status','metadata')" +
+      " UNION ALL SELECT name FROM sqlite_master WHERE type='table' AND name='gen_metadata'",
     );
-    if (!Array.isArray(rows)) return null;
-
-    const stepMap = new Map();
-    for (const r of rows) {
-      if (!r || typeof r.hex !== "string" || !r.hex.startsWith("X'")) continue;
-      const buf = Buffer.from(r.hex.slice(2, -1), "hex");
+    const queries = [];
+    if (schema.some(({ name }) => name === "gen_metadata")) {
+      queries.push("SELECT 0 AS kind, idx, hex(data) AS hex FROM gen_metadata");
+    }
+    if (schema.filter(({ name }) => name !== "gen_metadata").length === 4) {
+      queries.push("SELECT 1 AS kind, idx, hex(metadata) AS hex FROM steps WHERE step_type=15 AND status=3");
+    }
+    const generationsByStep = new Map();
+    const generationsByIndex = new Map();
+    const nativeSteps = new Map();
+    const sessionId = path.basename(dbPath, ".db");
+    for (const r of queries.length ? read(queries.join(" UNION ALL ") + " ORDER BY kind,idx") : []) {
+      if (!r.hex) continue;
+      const buf = Buffer.from(r.hex, "hex");
+      if (r.kind === 1) {
+        const step = extractAntigravityStepInfo(buf, sessionId);
+        if (step) {
+          const generation = generationsByIndex.get(step.generationIndex);
+          nativeSteps.set(r.idx, { ...step, model: generation?.model });
+        }
+        continue;
+      }
       const info = extractAntigravityGenInfo(buf);
+      if (info?.model) generationsByIndex.set(r.idx, info);
       if (
         info &&
         info.lastStepIndex != null &&
         (info.hasUsageMetadata || info.contextTokens > 0)
       ) {
-        stepMap.set(info.lastStepIndex + 1, info);
+        generationsByStep.set(info.lastStepIndex + 1, info);
       }
     }
-    // An empty map means the database was read successfully but has no usable
-    // metadata yet. Keep it distinct from null, which signals a transient read
-    // failure and must be retried on the next sync.
-    return stepMap;
+    return { generationsByStep, nativeSteps };
   } catch (_) {
     return null;
   } finally {
@@ -23328,20 +23964,6 @@ async function parseAntigravityFile({
   if (raw === null) {
     throw new Error(`Antigravity transcript could not be read: ${filePath}`);
   }
-  if (!raw.trim()) {
-    return {
-      lastLine: 0,
-      eventsAggregated: 0,
-      contextTokens: 0,
-      previousContextTokens: 0,
-      currentModel: null,
-      lastPlannerModel: null,
-      usageSource: "estimated",
-      dbReadOk: true,
-      contributions: {},
-    };
-  }
-
   const allLines = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -23354,7 +23976,11 @@ async function parseAntigravityFile({
   let eventsAggregated = 0;
   const contributions = {};
   const dbPath = resolveAntigravityDbPath(filePath);
-  const stepMap = dbPath ? readAntigravityConversationDb(dbPath) : null;
+  const database = dbPath ? readAntigravityConversationDb(dbPath) : null;
+  const stepMap = database?.generationsByStep;
+  const nativeSteps = database?.nativeSteps;
+  const matchedNativeSteps = new Set();
+  const hasNativeSteps = Boolean(nativeSteps?.size);
   // Resume cached context-token total + model so historical lines (i < lastLine)
   // don't need to be re-tokenized on every sync. Falls back to a full re-walk
   // when the cached state is missing (legacy cursor) or the file rotated.
@@ -23363,7 +23989,7 @@ async function parseAntigravityFile({
   const cachedTokens = Number.isFinite(initialContextTokens) ? initialContextTokens : 0;
   const cachedPrev = Number.isFinite(initialPrevContext) ? initialPrevContext : 0;
   const cachedModel = typeof initialModel === "string" ? initialModel : null;
-  const dbReadFailed = Boolean(dbPath) && stepMap === null;
+  const dbReadFailed = Boolean(dbPath) && database === null;
   if (dbReadFailed && initialUsageSource === "sqlite") {
     return {
       lastLine: Math.min(Number.isFinite(lastLine) ? lastLine : 0, lines.length),
@@ -23380,12 +24006,12 @@ async function parseAntigravityFile({
     };
   }
   const sqliteCursor = initialUsageSource === "sqlite";
-  const hasSqliteMetadata = Boolean(stepMap && stepMap.size > 0);
+  const hasSqliteMetadata = Boolean(stepMap?.size) || hasNativeSteps;
   const resumed =
     canResume &&
     (cachedTokens > 0 || cachedModel !== null) &&
     (!hasSqliteMetadata || sqliteCursor);
-  const scanStart = resumed ? lastLine : 0;
+  const scanStart = resumed && !hasNativeSteps ? lastLine : 0;
   let currentModel = resumed ? cachedModel : typeof initialModel === "string" ? initialModel : null;
   if (!currentModel) {
     currentModel = await readAntigravityDefaultModel(filePath);
@@ -23401,6 +24027,23 @@ async function parseAntigravityFile({
       typeof initialLastPlannerModel === "string" ? initialLastPlannerModel : cachedModel;
   }
   let lastCompletedLine = Math.min(Number.isFinite(lastLine) ? lastLine : 0, lines.length);
+
+  const addStep = (model, bucketStart, totals) => {
+    const cKey = `${source}|${model}|${bucketStart}|${projectKey || ""}`;
+    if (!contributions[cKey]) {
+      contributions[cKey] = { source, model, bucketStart, projectKey, projectRef, totals: initTotals() };
+    }
+    addTotals(contributions[cKey].totals, totals);
+    if (applyBuckets === false || !hourlyState || !touchedBuckets) return;
+    const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
+    addTotals(bucket.totals, totals);
+    touchedBuckets.add(bucketKey(source, model, bucketStart));
+    if (projectKey && projectState && projectTouchedBuckets) {
+      const projectBucket = getProjectBucket(projectState, projectKey, source, bucketStart, projectRef);
+      addTotals(projectBucket.totals, totals);
+      projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
+    }
+  };
 
   for (let i = scanStart; i < lines.length; i++) {
     const line = lines[i];
@@ -23422,19 +24065,27 @@ async function parseAntigravityFile({
     }
 
     const eventContextTokens = antigravityContextTokens(parsed);
+    const isPlanner = parsed.type === "PLANNER_RESPONSE";
+    const nativeStep = isPlanner ? nativeSteps?.get(parsed.step_index) : null;
+    if (nativeStep?.borrowed || (nativeStep && matchedNativeSteps.has(parsed.step_index))) {
+      lastCompletedLine = i + 1;
+      continue;
+    }
     const dbTurn =
-      parsed.type === "PLANNER_RESPONSE" && stepMap && Number.isFinite(parsed.step_index)
+      isPlanner && stepMap && Number.isFinite(parsed.step_index)
         ? stepMap.get(parsed.step_index)
         : null;
     const dbContextTokens = dbTurn && dbTurn.contextTokens > 0 ? dbTurn.contextTokens : 0;
-    if (dbTurn && dbTurn.model) {
-      const norm = normalizeAntigravityTranscriptModel(dbTurn.model);
-      if (norm) currentModel = norm;
-    }
+    const recordedModel = isPlanner ? normalizeAntigravityTranscriptModel(
+      nativeStep?.model || parsed.model || dbTurn?.model,
+    ) : null;
+    if (recordedModel) currentModel = recordedModel;
 
     if (!isNewEvent) {
       if (parsed.type === "PLANNER_RESPONSE") {
-        if (dbTurn?.hasUsageMetadata) {
+        if (nativeStep?.totals) {
+          contextTokens = dbContextTokens || nativeStep.totals.input_tokens + nativeStep.totals.cached_input_tokens;
+        } else if (dbTurn?.hasUsageMetadata) {
           contextTokens =
             dbContextTokens > 0
               ? dbContextTokens
@@ -23453,13 +24104,7 @@ async function parseAntigravityFile({
     }
 
     const timestamp = parsed.created_at;
-    if (!timestamp) {
-      contextTokens += eventContextTokens;
-      lastCompletedLine = i + 1;
-      continue;
-    }
-
-    const bucketStart = toUtcHalfHourStart(timestamp);
+    const bucketStart = nativeStep?.bucketStart || (timestamp ? toUtcHalfHourStart(timestamp) : null);
     if (!bucketStart) {
       contextTokens += eventContextTokens;
       lastCompletedLine = i + 1;
@@ -23470,8 +24115,18 @@ async function parseAntigravityFile({
     let delta = initTotals();
     let billedPlanner = false;
 
-    if (parsed.type === "PLANNER_RESPONSE") {
-      if (dbTurn?.hasUsageMetadata) {
+    if (isPlanner && (!parsed.status || parsed.status === "DONE")) {
+      const nativeTotals = nativeStep?.totals;
+      const reported = parsed.status === "DONE" && antigravityReportedTotals(
+        parsed.input_tokens, parsed.output_tokens, parsed.cache_read_tokens, parsed.cache_write_tokens,
+        nativeTotals?.reasoning_output_tokens,
+      );
+      if (reported || nativeTotals) {
+        delta = reported || nativeTotals;
+        billedPlanner = true;
+        if (nativeStep) matchedNativeSteps.add(parsed.step_index);
+        contextTokens = dbContextTokens || delta.input_tokens + delta.cached_input_tokens;
+      } else if (dbTurn?.hasUsageMetadata) {
         const uncached = dbTurn.uncachedInput || 0;
         const cached = dbTurn.cachedInput || 0;
         const reasoning = dbTurn.reasoningOutput || 0;
@@ -23528,36 +24183,7 @@ async function parseAntigravityFile({
       continue;
     }
 
-    const cKey = `${source}|${model}|${bucketStart}|${projectKey || ""}`;
-    if (!contributions[cKey]) {
-      contributions[cKey] = {
-        source,
-        model,
-        bucketStart,
-        projectKey: projectKey || null,
-        projectRef: projectRef || null,
-        totals: initTotals(),
-      };
-    }
-    addTotals(contributions[cKey].totals, delta);
-
-    if (applyBuckets !== false && hourlyState && touchedBuckets) {
-      const bucket = getHourlyBucket(hourlyState, source, model, bucketStart);
-      addTotals(bucket.totals, delta);
-      touchedBuckets.add(bucketKey(source, model, bucketStart));
-
-      if (projectKey && projectState && projectTouchedBuckets) {
-        const projectBucket = getProjectBucket(
-          projectState,
-          projectKey,
-          source,
-          bucketStart,
-          projectRef,
-        );
-        addTotals(projectBucket.totals, delta);
-        projectTouchedBuckets.add(projectBucketKey(projectKey, source, bucketStart));
-      }
-    }
+    addStep(model, bucketStart, delta);
     const isNewForCounter = watermarkLine > 0 ? i >= watermarkLine : true;
     if (isNewForCounter) {
       eventsAggregated += 1;
@@ -23572,6 +24198,17 @@ async function parseAntigravityFile({
     lastCompletedLine = i + 1;
   }
 
+  // Legacy cursors already counted older history without per-file totals.
+  // Only reconcile native-only history when the ledger owns that history.
+  if (baselineLine === 0 && lastLine === 0) {
+    for (const [index, step] of nativeSteps || []) {
+      if (!step.totals || matchedNativeSteps.has(index)) continue;
+      const model = normalizeAntigravityTranscriptModel(step.model) || "antigravity-unknown";
+      addStep(model, step.bucketStart, step.totals);
+      if (watermarkLine === 0) eventsAggregated += 1;
+    }
+  }
+
   return {
     lastLine: lastCompletedLine,
     eventsAggregated,
@@ -23580,7 +24217,8 @@ async function parseAntigravityFile({
     currentModel,
     lastPlannerModel,
     usageSource: hasSqliteMetadata ? "sqlite" : "estimated",
-    dbReadOk: !dbPath || stepMap !== null,
+    hasNativeSteps,
+    dbReadOk: !dbPath || database !== null,
     contributions,
   };
 }
@@ -25913,7 +26551,7 @@ async function parseDshIncremental({ sessionFiles, cursors, queuePath, onProgres
 // non-owning duplicate is re-read rather than storing a second full ledger.
 const COMMAND_CODE_SOURCE = "command-code";
 const COMMAND_CODE_STATE_VERSION = 3;
-const COMMAND_CODE_FILE_CACHE_VERSION = 3;
+const COMMAND_CODE_FILE_CACHE_VERSION = 4;
 const COMMAND_CODE_HEADER_MAX_BYTES = 65536;
 const COMMAND_CODE_HOME_DIR = ".commandcode";
 const COMMAND_CODE_PROJECTS_DIR = "projects";
@@ -26204,7 +26842,14 @@ function normalizeCommandCodeState(raw) {
       const size = Number(value.size);
       const mtimeMs = Number(value.mtimeMs);
       if (!Number.isFinite(size) || !Number.isFinite(mtimeMs)) continue;
-      files[key] = { size, mtimeMs };
+      const file = { size, mtimeMs };
+      for (const field of ["ino", "ctimeMs", "nlink"]) {
+        if (Number.isFinite(Number(value[field]))) file[field] = Number(value[field]);
+      }
+      if (typeof value.contentHash === "string" && value.contentHash) {
+        file.contentHash = value.contentHash;
+      }
+      files[key] = file;
     }
   }
   const fileIndex = {};
@@ -26239,54 +26884,110 @@ function normalizeCommandCodeState(raw) {
 // TOCTOU shape CodeQL reports as js/file-system-race). Returns null for a
 // missing or non-file path while preserving durable history. Other observation
 // failures propagate before any queues or cursors are published.
+async function hashCommandCodeFile(handle, size) {
+  // A full digest is deliberate. The Linux QA fixture reproduced collisions
+  // across all available stat fields, so sampling or metadata-only checks
+  // would still be allowed to serve stale token totals.
+  const hash = crypto.createHash("sha256");
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  while (offset < size) {
+    const length = Math.min(buffer.length, size - offset);
+    const { bytesRead } = await handle.read(buffer, 0, length, offset);
+    if (!bytesRead) return null;
+    hash.update(buffer.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+  return hash.digest("hex");
+}
+
 async function readCommandCodeSessionSnapshot(filePath, previous = null, headerRanges = null) {
   let handle;
   try {
     handle = await fs.open(filePath, "r");
     let stat = await handle.stat();
     if (!stat.isFile()) return null;
-    const metadata = { size: stat.size, mtimeMs: stat.mtimeMs };
+    const metadata = {
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ino: stat.ino || 0,
+      ctimeMs: stat.ctimeMs,
+      nlink: stat.nlink || 0,
+    };
     if (
       previous &&
       previous.size === metadata.size &&
       previous.mtimeMs === metadata.mtimeMs &&
+      previous.ino === metadata.ino &&
+      previous.ctimeMs === metadata.ctimeMs &&
+      previous.nlink === metadata.nlink &&
       (!headerRanges || headerRanges.reduce((sum, range) => sum + range.length, 0) <= COMMAND_CODE_HEADER_MAX_BYTES)
     ) {
-      if (!headerRanges) return { ...metadata, unchanged: true, text: null };
-      // Store byte ranges, never cwd. Positional reads through this same handle
-      // refresh only header lines, preserving Unicode and leading whitespace
-      // without materializing any of the cached message bodies.
-      const headers = [];
-      let complete = true;
-      for (const { start, length } of headerRanges) {
-        const data = Buffer.alloc(length);
-        let offset = 0;
-        while (offset < length) {
-          const { bytesRead } = await handle.read(data, offset, length - offset, start + offset);
-          if (!bytesRead) { complete = false; break; }
-          offset += bytesRead;
-        }
-        if (!complete) break;
-        headers.push(data.toString("utf8"));
-      }
+      const contentHash = await hashCommandCodeFile(handle, stat.size);
       const finalStat = await handle.stat();
-      if (complete && finalStat.size === stat.size && finalStat.mtimeMs === stat.mtimeMs) {
-        return { ...metadata, unchanged: true, text: headers.join("\n") };
+      if (
+        !previous.contentHash ||
+        previous.contentHash !== contentHash ||
+        !contentHash ||
+        finalStat.size !== stat.size ||
+        finalStat.mtimeMs !== stat.mtimeMs ||
+        finalStat.ino !== stat.ino ||
+        finalStat.ctimeMs !== stat.ctimeMs ||
+        finalStat.nlink !== stat.nlink
+      ) {
+        stat = finalStat;
+      } else {
+        const headers = headerRanges
+          ? []
+          : null;
+        if (headers) {
+          for (const { start, length } of headerRanges) {
+            const data = Buffer.alloc(length);
+            let offset = 0;
+            while (offset < length) {
+              const { bytesRead } = await handle.read(data, offset, length - offset, start + offset);
+              if (!bytesRead) return { ...metadata, contentHash, unchanged: false, text: "" };
+              offset += bytesRead;
+            }
+            headers.push(data.toString("utf8"));
+          }
+        }
+        const afterHeaders = await handle.stat();
+        if (
+          afterHeaders.size === stat.size &&
+          afterHeaders.mtimeMs === stat.mtimeMs &&
+          afterHeaders.ino === stat.ino &&
+          afterHeaders.ctimeMs === stat.ctimeMs &&
+          afterHeaders.nlink === stat.nlink
+        ) {
+          return { ...metadata, contentHash, unchanged: true, text: headers?.join("\n") || null };
+        }
+        stat = afterHeaders;
       }
-      // The file changed during the header read. Rebuild through this handle;
-      // positional reads above did not advance its full-read file position.
-      stat = finalStat;
     }
     const data = await handle.readFile();
     const finalStat = await handle.stat();
-    const finalMetadata = { size: finalStat.size, mtimeMs: finalStat.mtimeMs };
+    const finalMetadata = {
+      size: finalStat.size,
+      mtimeMs: finalStat.mtimeMs,
+      ino: finalStat.ino || 0,
+      ctimeMs: finalStat.ctimeMs,
+      nlink: finalStat.nlink || 0,
+      contentHash: crypto.createHash("sha256").update(data).digest("hex"),
+    };
     // Appends and equal-size rewrites during a full read both need a retry:
     // old bytes must not be acknowledged under the rewritten file's metadata.
     if (
       finalMetadata.size !== data.length ||
       finalMetadata.size !== stat.size ||
-      finalMetadata.mtimeMs !== stat.mtimeMs
-    ) finalMetadata.mtimeMs = -1;
+      finalMetadata.mtimeMs !== stat.mtimeMs ||
+      finalMetadata.ino !== (stat.ino || 0) ||
+      finalMetadata.ctimeMs !== stat.ctimeMs ||
+      finalMetadata.nlink !== (stat.nlink || 0)
+    ) {
+      finalMetadata.mtimeMs = -1;
+      finalMetadata.ctimeMs = -1;
+    }
     return { ...finalMetadata, unchanged: false, text: data.toString("utf8") };
   } catch (error) {
     if (isCommandCodePathMissing(error)) return null;
@@ -26351,7 +27052,14 @@ async function parseCommandCodeIncremental({
       projectEnabled && ownsSnapshot ? index.headerRanges : null,
     );
     if (!snapshot) continue;
-    nextFiles[filePath] = { size: snapshot.size, mtimeMs: snapshot.mtimeMs };
+    nextFiles[filePath] = {
+      size: snapshot.size,
+      mtimeMs: snapshot.mtimeMs,
+      ino: snapshot.ino,
+      ctimeMs: snapshot.ctimeMs,
+      nlink: snapshot.nlink,
+      contentHash: snapshot.contentHash,
+    };
 
     const parsed = extractCommandCodeSessionUsage(snapshot.text);
 
@@ -26669,6 +27377,8 @@ module.exports = {
   readUnslothUsageRows,
   normalizeUnslothUsageRow,
   parseUnslothIncremental,
+  parseOllamaIncremental,
+  parseMlxIncremental,
   resolveAnythingllmDbPath,
   parseAnythingllmTimestamp,
   readAnythingllmUsageRows,
@@ -26699,12 +27409,19 @@ module.exports = {
   resolvePiDefaultModel,
   parsePiIncremental,
   piAgentDirCollidesWithOmp,
+  piSourceForProvider,
   omoAgentDirCollidesWithOmp,
   resolvePrimeAgentHome,
   resolvePrimeAgentDir,
   resolvePrimeAgentSessionFiles,
   resolvePrimeAgentDefaultModel,
   parsePrimeAgentIncremental,
+  DEEPAI_CODE_SOURCE,
+  resolveDeepaiCodeUserdataDir,
+  resolveDeepaiCodeAgentDirs,
+  resolveDeepaiCodeSessionsDir,
+  resolveDeepaiCodeSessionFiles,
+  parseDeepaiCodeIncremental,
   resolveMinimaxCodeHome,
   resolveMinimaxCodeSessionsDir,
   resolveMinimaxCodeSessionFiles,
@@ -26734,6 +27451,10 @@ module.exports = {
   toUtcHalfHourStart,
   totalsKey,
   claudeMessageDedupKey,
+  claudeMessageDedupKeys,
+  claudeBareMessageId,
+  claudeMessageAlreadySeen,
+  rememberClaudeMessage,
   normalizeClaudeUsage,
   groupBucketKey,
   // Exposed for regression tests covering nested-group remote URLs.
@@ -26745,6 +27466,7 @@ module.exports = {
   resolveGrokBuildHome,
   resolveGrokBuildSessions,
   parseGrokBuildIncremental,
+  extractGrokTurnUsageEvents,
 
   // Antigravity (Google Gemini) - Session logs parser
   ANTIGRAVITY_CURSOR_VERSION,
