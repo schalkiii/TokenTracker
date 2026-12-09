@@ -73,6 +73,9 @@ const {
   resolvePrimeAgentDir,
   resolveCraftSessionFiles,
   resolveCraftConfigDir,
+  resolveDoubaoSessionFiles,
+  isDoubaoEstimateEnabled,
+  resolveDoubaoSystemTokens,
   resolveReasonixHome,
   resolveReasonixTelemetryFiles,
   resolveMuseHome,
@@ -555,6 +558,13 @@ async function cmdStatus(argv = []) {
   const craftConfigDir = resolveCraftConfigDir(process.env);
   const craftInstalled = Boolean(craftConfigDir && fssync.existsSync(craftConfigDir));
   const craftFiles = craftInstalled ? resolveCraftSessionFiles(process.env) : [];
+
+  // Doubao desktop work-task agent — passive, ESTIMATED, opt-in.
+  const doubaoFiles = resolveDoubaoSessionFiles(process.env);
+  const doubaoInstalled = doubaoFiles.length > 0;
+  const doubaoEstimateEnabled = isDoubaoEstimateEnabled(process.env);
+  // Per-request overhead: instruction/tool floor + the measured skill catalog.
+  const doubaoSystemTokens = resolveDoubaoSystemTokens(process.env);
 
   // Reasonix — passive scan of content-free cumulative telemetry sidecars.
   const reasonixHome = resolveReasonixHome(process.env);
@@ -1177,6 +1187,18 @@ async function cmdStatus(argv = []) {
         craft: craftInstalled
           ? { installed: true, files: craftFiles.length }
           : { installed: false },
+        doubao: doubaoInstalled
+          ? {
+              installed: true,
+              files: doubaoFiles.length,
+              estimate_enabled: doubaoEstimateEnabled,
+              system_tokens: doubaoSystemTokens,
+            }
+          : {
+              installed: false,
+              estimate_enabled: doubaoEstimateEnabled,
+              system_tokens: doubaoSystemTokens,
+            },
         reasonix: reasonixInstalled
           ? { installed: true, files: reasonixFiles.length }
           : { installed: false },
@@ -1381,6 +1403,13 @@ async function cmdStatus(argv = []) {
         : null,
       craftInstalled
         ? `- Craft Agents: passive reader (${craftFiles.length} session jsonl file${craftFiles.length !== 1 ? "s" : ""} found)`
+        : null,
+      doubaoInstalled
+        ? `- Doubao work-task agent: passive ESTIMATE (${doubaoFiles.length} agent transcript${doubaoFiles.length !== 1 ? "s" : ""} found, ${
+            doubaoEstimateEnabled
+              ? `enabled, ~${(doubaoSystemTokens / 1000).toFixed(1)}k system tokens/request`
+              : "disabled: set TOKENTRACKER_DOUBAO_ESTIMATE=1"
+          })`
         : null,
       reasonixInstalled
         ? `- Reasonix: passive reader (${reasonixFiles.length} telemetry file${reasonixFiles.length !== 1 ? "s" : ""} found)`
